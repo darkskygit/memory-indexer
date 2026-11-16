@@ -18,7 +18,8 @@ impl MemoryIndex {
             return Ok(Vec::new());
         }
         let sorts = effective_sorts(&options.sort);
-        let mut heap = BinaryHeap::with_capacity(size + 1);
+        let mut heap =
+            BinaryHeap::with_capacity(size.saturating_add(1).min(evaluated.docs.len() as usize));
         for doc in evaluated.docs.iter() {
             let candidate = self.candidate(doc, evaluated.scores[doc as usize], &sorts)?;
             if let Some(after) = &options.after {

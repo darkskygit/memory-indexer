@@ -11,7 +11,6 @@ use crate::{
 use super::{Query, SearchOptions, Sort};
 
 const MAX_QUERY_TOKENS: usize = 64;
-const MAX_SEARCH_LIMIT: usize = 10_000;
 const MIN_SHOULD_MATCH_RATIO: f32 = 0.6;
 
 pub(super) struct EvalResult {
@@ -22,13 +21,6 @@ pub(super) struct EvalResult {
 impl MemoryIndex {
     pub(super) fn validate_search(&self, query: &Query, options: &SearchOptions) -> Result<()> {
         self.validate_query(query)?;
-        if options.limit > MAX_SEARCH_LIMIT
-            || options.offset.saturating_add(options.limit) > MAX_SEARCH_LIMIT
-        {
-            return Err(Error::InvalidQuery(format!(
-                "search window exceeds {MAX_SEARCH_LIMIT}"
-            )));
-        }
         if options.after.is_some() && options.offset != 0 {
             return Err(Error::InvalidQuery(
                 "offset and search-after are mutually exclusive".into(),

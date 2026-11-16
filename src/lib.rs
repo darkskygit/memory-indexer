@@ -188,6 +188,35 @@ mod tests {
                 .upsert(document(&fixture, id, workspace, text, rank))
                 .unwrap();
         }
+        for count in [0, 1, 10_001] {
+            let mut all = MemoryIndex::new(fixture.schema.clone());
+            for id in 0..count {
+                all.upsert(document(
+                    &fixture,
+                    &format!("doc-{id:05}"),
+                    "w1",
+                    "search",
+                    id,
+                ))
+                .unwrap();
+            }
+            let mut options = SearchOptions::new(usize::MAX);
+            options.stored_fields = vec![fixture.content];
+            let result = all.search(&Query::All, options.clone()).unwrap();
+            assert_eq!(result.total, count as usize);
+            assert_eq!(result.hits.len(), count as usize);
+            if let Some(first) = result.hits.first() {
+                assert_eq!(first.id, "doc-00000");
+                assert_eq!(first.fields[0].1, vec![Value::String("search".into())]);
+            }
+            options.offset = 1;
+            assert_eq!(
+                all.search(&Query::All, options.clone()).unwrap().hits.len(),
+                (count as usize).saturating_sub(1)
+            );
+            options.offset = usize::MAX;
+            assert!(all.search(&Query::All, options).unwrap().hits.is_empty());
+        }
         let query = Query::boolean(
             vec![
                 Query::term(fixture.workspace, "w1"),
@@ -211,6 +240,12 @@ mod tests {
         assert_eq!(first.total, 2);
         assert_eq!(first.hits[0].id, "a");
         assert!(!first.hits[0].highlights.is_empty());
+        let mut offset_options = options.clone();
+        offset_options.offset = 1;
+        assert_eq!(
+            ids(index.search(&query, offset_options).unwrap()),
+            vec!["b"]
+        );
         let mut second_options = options;
         second_options.after = Some(first.hits[0].sort_values.clone());
         assert_eq!(
