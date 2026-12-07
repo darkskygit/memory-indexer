@@ -1,38 +1,43 @@
 mod collect;
-mod evaluate;
-mod types;
+mod eval;
+mod highlight;
+mod plan;
+mod proximity;
+mod query;
+mod text;
 
 use std::collections::HashMap;
 
 use roaring::RoaringBitmap;
 
-use crate::{Error, FieldType, MemoryIndex, Result, Value, index::FieldIndex};
+use crate::{Error, MemoryIndex, Result, Value, index::DocId, index::FieldIndex};
 
-pub use types::{
-    AggregationResult, Bucket, Highlight, Query, SearchHit, SearchOptions, SearchResult, Sort,
-    SortOrder, SortValue, TermsAggregation,
+pub use query::{
+    AggregationResult, Bucket, Highlight, Query, SearchHit, SearchMode, SearchOptions,
+    SearchResult, Sort, SortOrder, SortValue, TermsAggregation,
 };
-
-use evaluate::EvalResult;
 
 impl MemoryIndex {
     pub fn search(&self, query: &Query, options: SearchOptions) -> Result<SearchResult> {
-        self.validate_search(query, &options)?;
-        let evaluated = self.evaluate(query, Some(&self.state.live_docs))?;
-        let total = evaluated.docs.len() as usize;
+        let plan = self.validate_search(query, &options)?;
+        let evaluated = plan.evaluate(&self.state.live_docs, self.state.documents.slots.len());
+        let total = doc_count(&evaluated.docs);
         if options.limit == 0 {
             return Ok(SearchResult {
                 total,
                 hits: Vec::new(),
             });
         }
-        let candidates = self.collect_top_k(&evaluated, &options)?;
-        let hits = candidates
-            .into_iter()
-            .skip(options.offset)
-            .map(|candidate| self.materialize_hit(query, candidate, &options))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(SearchResult { total, hits })
+        let ranked = self.top_k(&evaluated.docs, &evaluated.scores, &options);
+        let highlight_terms = if ranked.len() > options.offset {
+            highlight::highlight_plan(&plan, &options)
+        } else {
+            Vec::new()
+        };
+        Ok(SearchResult {
+            total,
+            hits: self.hits(ranked, &options, &highlight_terms),
+        })
     }
 
     pub fn aggregate(
@@ -40,99 +45,104 @@ impl MemoryIndex {
         query: &Query,
         aggregation: TermsAggregation,
     ) -> Result<AggregationResult> {
-        let field = self
-            .schema
-            .field(aggregation.field)
-            .ok_or_else(|| Error::InvalidQuery("unknown aggregation field".into()))?;
-        if !matches!(field.field_type, FieldType::Keyword) || !field.options.indexed {
-            return Err(Error::InvalidQuery(
-                "terms aggregation requires indexed Keyword field".into(),
-            ));
-        }
-        if let Some(options) = &aggregation.top_hits {
-            self.validate_search(query, options)?;
-        }
-        let evaluated = self.evaluate(query, Some(&self.state.live_docs))?;
-        let FieldIndex::Keyword(index) = &self.state.fields[aggregation.field.index()] else {
-            unreachable!()
-        };
-        let mut buckets: HashMap<u32, BucketState> = HashMap::new();
-        for doc in evaluated.docs.iter() {
-            let values = &index.doc_values[doc as usize];
-            if values.is_empty() {
-                continue;
+        let index = match (
+            self.schema.field(aggregation.field),
+            self.state.field(aggregation.field),
+        ) {
+            (Some(field), Some(FieldIndex::Keyword(index))) if field.options.indexed => index,
+            _ => {
+                return Err(Error::InvalidQuery(
+                    "terms aggregation requires indexed Keyword field".into(),
+                ));
             }
-            let score = evaluated
-                .scores
-                .get(doc as usize)
-                .copied()
-                .unwrap_or_default();
-            for value in values {
-                let bucket = buckets.entry(*value).or_insert_with(|| BucketState {
-                    docs: RoaringBitmap::new(),
+        };
+        let top_hits = aggregation.top_hits.as_ref();
+        let plan = match top_hits {
+            Some(options) => self.validate_search(query, options)?,
+            None => self.plan(query)?,
+        };
+        let evaluated = plan.evaluate(&self.state.live_docs, self.state.documents.slots.len());
+        let mut buckets: HashMap<u32, BucketState> = HashMap::new();
+        for doc in &evaluated.docs {
+            let Some(values) = index.doc_values.get(doc as usize) else {
+                continue;
+            };
+            let score = evaluated.scores.get(doc);
+            for &value in values {
+                let bucket = buckets.entry(value).or_insert_with(|| BucketState {
+                    docs: top_hits.map(|_| RoaringBitmap::new()),
                     count: 0,
                     max_score: 0.0,
                 });
-                bucket.docs.insert(doc);
-                bucket.count += 1;
-                bucket.max_score = bucket.max_score.max(score);
+                bucket.add(doc, score);
             }
         }
-        let total = evaluated.docs.len() as usize;
+        let highlight_terms = top_hits
+            .map(|options| highlight::highlight_plan(&plan, options))
+            .unwrap_or_default();
+        let key = |id: u32| index.values.get(id as usize);
         let mut buckets = buckets.into_iter().collect::<Vec<_>>();
         buckets.sort_by(|(a_id, a), (b_id, b)| {
             b.max_score
                 .total_cmp(&a.max_score)
-                .then_with(|| index.values[*a_id as usize].cmp(&index.values[*b_id as usize]))
+                .then_with(|| key(*a_id).cmp(&key(*b_id)))
         });
         let buckets = buckets
             .into_iter()
             .skip(aggregation.offset)
             .take(aggregation.limit)
             .map(|(value, bucket)| {
-                let hits = if let Some(options) = &aggregation.top_hits {
-                    let bucket_eval = EvalResult {
-                        docs: bucket.docs,
-                        scores: evaluated.scores.clone(),
-                    };
-                    self.collect_top_k(&bucket_eval, options)?
-                        .into_iter()
-                        .skip(options.offset)
-                        .map(|candidate| self.materialize_hit(query, candidate, options))
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    Vec::new()
+                let hits = match (top_hits, &bucket.docs) {
+                    (Some(options), Some(docs)) => {
+                        let ranked = self.top_k(docs, &evaluated.scores, options);
+                        self.hits(ranked, options, &highlight_terms)
+                    }
+                    _ => Vec::new(),
                 };
-                Ok(Bucket {
-                    key: Value::String(index.values[value as usize].to_string()),
+                Bucket {
+                    key: Value::String(key(value).map(ToString::to_string).unwrap_or_default()),
                     count: bucket.count,
                     max_score: bucket.max_score,
                     hits,
-                })
+                }
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(AggregationResult { total, buckets })
+            .collect();
+        Ok(AggregationResult {
+            total: doc_count(&evaluated.docs),
+            buckets,
+        })
     }
 
-    pub fn delete_by_query(&mut self, query: &Query) -> Result<usize> {
-        self.validate_query(query)?;
-        let docs = self
-            .evaluate(query, Some(&self.state.live_docs))?
+    /// Live documents matching `query`.
+    pub(crate) fn matching_docs(&self, query: &Query) -> Result<Vec<DocId>> {
+        let plan = self.plan(query)?;
+        Ok(plan
+            .evaluate(&self.state.live_docs, self.state.documents.slots.len())
             .docs
             .iter()
-            .collect::<Vec<_>>();
-        for doc in &docs {
-            assert!(self.remove_doc(*doc, true));
-        }
-        if !docs.is_empty() {
-            self.state.change_sequence += 1;
-        }
-        Ok(docs.len())
+            .collect())
     }
 }
 
+/// Document ids are `u32`, so a document count always fits `usize` on the
+/// 32- and 64-bit targets this crate supports.
+fn doc_count(docs: &RoaringBitmap) -> usize {
+    usize::try_from(docs.len()).unwrap_or(usize::MAX)
+}
+
 struct BucketState {
-    docs: RoaringBitmap,
+    /// Documents of the bucket; only collected for top hits.
+    docs: Option<RoaringBitmap>,
     count: u64,
     max_score: f32,
+}
+
+impl BucketState {
+    fn add(&mut self, doc: DocId, score: f32) {
+        if let Some(docs) = &mut self.docs {
+            docs.insert(doc);
+        }
+        self.count += 1;
+        self.max_score = self.max_score.max(score);
+    }
 }

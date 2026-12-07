@@ -1,4 +1,25 @@
-use crate::{FieldId, SearchMode, Value};
+use serde::{Deserialize, Serialize};
+
+use crate::{FieldId, Value};
+
+/// Search execution strategy for a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchMode {
+    /// Only search original terms.
+    Exact,
+    /// Search derived pinyin domains.
+    Pinyin,
+    /// Allow fuzzy matching for tolerant recall.
+    Fuzzy,
+    /// Try exact first, then pinyin and fuzzy fallbacks.
+    Auto,
+    /// One pass over every recall path, ranked by weight: exact (1.0) >
+    /// pinyin (0.9 full / 0.85 prefix) > original prefix (0.8) > in-term
+    /// substring (0.75) > fuzzy (0.7 × similarity). Unlike `Auto`, an exact
+    /// hit does not suppress prefix/pinyin matches (`doc` also finds
+    /// `document`, `can` also finds 参考). Suited to as-you-type search.
+    Hybrid,
+}
 
 #[derive(Debug, Clone)]
 pub enum Query {
@@ -26,6 +47,7 @@ pub enum Query {
 }
 
 impl Query {
+    #[must_use]
     pub fn text(field: FieldId, query: impl Into<String>, mode: SearchMode) -> Self {
         Self::Text {
             field,
@@ -34,6 +56,7 @@ impl Query {
         }
     }
 
+    #[must_use]
     pub fn term(field: FieldId, value: impl Into<Value>) -> Self {
         Self::Term {
             field,
@@ -41,6 +64,7 @@ impl Query {
         }
     }
 
+    #[must_use]
     pub fn boolean(must: Vec<Query>, should: Vec<Query>, must_not: Vec<Query>) -> Self {
         Self::Boolean {
             must,
@@ -84,6 +108,7 @@ pub struct SearchOptions {
 }
 
 impl SearchOptions {
+    #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
             limit,

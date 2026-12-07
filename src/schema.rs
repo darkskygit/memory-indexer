@@ -3,18 +3,28 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{DictionaryConfig, Error, PositionEncoding, Result};
+use crate::{DictionaryConfig, Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldId(pub u16);
 
 impl FieldId {
-    pub(crate) fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self.0 as usize
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Unit of highlight offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PositionEncoding {
+    /// UTF-8 byte offsets.
+    Bytes,
+    /// UTF-16 code-unit offsets (JavaScript string indices).
+    #[default]
+    Utf16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FieldOptions {
     pub indexed: bool,
     pub stored: bool,
@@ -23,6 +33,7 @@ pub struct FieldOptions {
 }
 
 impl FieldOptions {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             indexed: false,
@@ -32,38 +43,37 @@ impl FieldOptions {
         }
     }
 
+    #[must_use]
     pub const fn indexed(mut self) -> Self {
         self.indexed = true;
         self
     }
 
+    #[must_use]
     pub const fn stored(mut self) -> Self {
         self.stored = true;
         self
     }
 
+    #[must_use]
     pub const fn sortable(mut self) -> Self {
         self.sortable = true;
         self
     }
 
+    #[must_use]
     pub const fn multi_value(mut self) -> Self {
         self.multi_value = true;
         self
     }
 
+    #[must_use]
     pub const fn indexed_stored() -> Self {
         Self::new().indexed().stored()
     }
 }
 
-impl Default for FieldOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TextOptions {
     pub pinyin: bool,
     pub prefix: bool,
@@ -72,6 +82,7 @@ pub struct TextOptions {
 }
 
 impl TextOptions {
+    #[must_use]
     pub const fn multilingual() -> Self {
         Self {
             pinyin: false,
@@ -81,30 +92,28 @@ impl TextOptions {
         }
     }
 
+    #[must_use]
     pub const fn with_pinyin(mut self) -> Self {
         self.pinyin = true;
         self
     }
 
+    #[must_use]
     pub const fn with_prefix(mut self) -> Self {
         self.prefix = true;
         self
     }
 
+    #[must_use]
     pub const fn with_fuzzy(mut self) -> Self {
         self.fuzzy = true;
         self
     }
 
+    #[must_use]
     pub const fn with_positions(mut self) -> Self {
         self.positions = true;
         self
-    }
-}
-
-impl Default for TextOptions {
-    fn default() -> Self {
-        Self::multilingual()
     }
 }
 
@@ -133,6 +142,7 @@ pub struct Schema {
 }
 
 impl Schema {
+    #[must_use]
     pub fn builder() -> SchemaBuilder {
         SchemaBuilder::default()
     }
@@ -149,25 +159,18 @@ impl Schema {
         self.fields.iter().find(|field| field.name == name)
     }
 
-    pub fn position_encoding(&self) -> PositionEncoding {
+    #[must_use]
+    pub const fn position_encoding(&self) -> PositionEncoding {
         self.position_encoding
     }
 
-    pub fn fingerprint(&self) -> [u8; 32] {
+    #[must_use]
+    pub const fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
 
     pub(crate) fn dictionary(&self) -> Option<&DictionaryConfig> {
         self.dictionary.as_ref()
-    }
-
-    pub(crate) fn validate_fingerprint(&self) -> bool {
-        self.fingerprint
-            == schema_fingerprint(
-                &self.fields,
-                self.position_encoding,
-                self.dictionary.as_ref(),
-            )
     }
 }
 
@@ -179,11 +182,13 @@ pub struct SchemaBuilder {
 }
 
 impl SchemaBuilder {
+    #[must_use]
     pub fn position_encoding(mut self, encoding: PositionEncoding) -> Self {
         self.position_encoding = encoding;
         self
     }
 
+    #[must_use]
     pub fn dictionary(mut self, dictionary: DictionaryConfig) -> Self {
         self.dictionary = Some(dictionary);
         self
@@ -211,15 +216,23 @@ impl SchemaBuilder {
     }
 
     fn push(&mut self, name: String, field_type: FieldType, options: FieldOptions) -> FieldId {
-        let id = FieldId(u16::try_from(self.fields.len()).expect("schema field limit exceeded"));
+        // Overflow is reported by `build`, which rejects more than u16::MAX fields.
+        let id = FieldId(u16::try_from(self.fields.len()).unwrap_or(u16::MAX));
         self.fields.push((name, field_type, options));
         id
     }
 
     pub fn build(self) -> Result<Schema> {
+        if self.fields.len() > usize::from(u16::MAX) {
+            return Err(Error::InvalidSchema(format!(
+                "schema has {} fields; the limit is {}",
+                self.fields.len(),
+                u16::MAX
+            )));
+        }
         let mut names = HashSet::new();
         let mut fields = Vec::with_capacity(self.fields.len());
-        for (index, (name, field_type, options)) in self.fields.into_iter().enumerate() {
+        for (id, (name, field_type, options)) in (0..=u16::MAX).zip(self.fields) {
             if name.is_empty() || !names.insert(name.clone()) {
                 return Err(Error::InvalidSchema(format!(
                     "duplicate or empty field name: {name}"
@@ -249,7 +262,7 @@ impl SchemaBuilder {
                 )));
             }
             fields.push(Field {
-                id: FieldId(index as u16),
+                id: FieldId(id),
                 name,
                 field_type,
                 options,
@@ -282,10 +295,10 @@ fn schema_fingerprint(
             FieldType::Text(options) => {
                 hasher.update([
                     0,
-                    options.pinyin as u8,
-                    options.prefix as u8,
-                    options.fuzzy as u8,
-                    options.positions as u8,
+                    u8::from(options.pinyin),
+                    u8::from(options.prefix),
+                    u8::from(options.fuzzy),
+                    u8::from(options.positions),
                 ]);
             }
             FieldType::Keyword => hasher.update([1]),
@@ -293,10 +306,10 @@ fn schema_fingerprint(
             FieldType::Bool => hasher.update([3]),
         }
         hasher.update([
-            field.options.indexed as u8,
-            field.options.stored as u8,
-            field.options.sortable as u8,
-            field.options.multi_value as u8,
+            u8::from(field.options.indexed),
+            u8::from(field.options.stored),
+            u8::from(field.options.sortable),
+            u8::from(field.options.multi_value),
         ]);
     }
     for dictionary in [

@@ -1,24 +1,29 @@
+mod documents;
 mod field;
+pub(crate) mod maintenance;
 mod mutation;
-pub(crate) mod optimize;
+mod prepare;
+pub(crate) mod recall;
 mod text;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
 
 use crate::{FieldId, Schema, Value};
+
+pub(crate) use documents::DocumentStore;
+pub(crate) use field::FieldIndex;
+pub(crate) use prepare::PreparedField;
+pub(crate) use text::{TextDocState, TextIndex, occurrences_of};
 
 pub(crate) type DocId = u32;
 pub(crate) type TermId = u32;
 
-pub(crate) use field::FieldIndex;
-pub(crate) use text::TextIndex;
-
+/// Everything an index holds besides its schema; the checkpoint payload.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct MemoryIndexState {
+pub(crate) struct IndexState {
     pub(crate) documents: DocumentStore,
     pub(crate) fields: Vec<FieldIndex>,
     pub(crate) live_docs: RoaringBitmap,
@@ -26,60 +31,7 @@ pub(crate) struct MemoryIndexState {
     pub(crate) persisted_sequence: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct DocumentStore {
-    pub(crate) slots: Vec<Option<DocumentSlot>>,
-    #[serde(skip, default)]
-    pub(crate) external_ids: HashMap<SmolStr, DocId>,
-    pub(crate) free: Vec<DocId>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct DocumentSlot {
-    pub(crate) external_id: SmolStr,
-    pub(crate) stored: Vec<Option<StoredValues>>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum StoredValues {
-    One(Value),
-    Many(Vec<Value>),
-}
-
-impl StoredValues {
-    pub(crate) fn new(mut values: Vec<Value>) -> Self {
-        if values.len() == 1 {
-            Self::One(values.pop().unwrap())
-        } else {
-            Self::Many(values)
-        }
-    }
-
-    pub(crate) fn as_slice(&self) -> &[Value] {
-        match self {
-            Self::One(value) => std::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct PreparedDocument {
-    pub(crate) external_id: SmolStr,
-    pub(crate) stored: Vec<Option<StoredValues>>,
-    pub(crate) indexed: Vec<PreparedField>,
-}
-
-#[derive(Debug)]
-pub(crate) enum PreparedField {
-    Missing,
-    Text(text::PreparedText),
-    Keyword(Vec<SmolStr>),
-    I64(i64),
-    Bool(bool),
-}
-
-impl MemoryIndexState {
+impl IndexState {
     pub(crate) fn new(schema: &Schema) -> Self {
         Self {
             documents: DocumentStore::default(),
@@ -90,61 +42,92 @@ impl MemoryIndexState {
         }
     }
 
+    pub(crate) fn memory_usage_bytes(&self) -> usize {
+        self.documents.memory_usage_bytes()
+            + self.live_docs.serialized_size()
+            + self.fields.capacity() * std::mem::size_of::<FieldIndex>()
+            + self
+                .fields
+                .iter()
+                .map(FieldIndex::memory_usage_bytes)
+                .sum::<usize>()
+    }
+
+    #[inline]
     pub(crate) fn external_id(&self, doc: DocId) -> Option<&str> {
         self.documents
-            .slots
-            .get(doc as usize)
-            .and_then(Option::as_ref)
+            .slot(doc)
             .map(|slot| slot.external_id.as_str())
     }
 
     pub(crate) fn stored_values(&self, doc: DocId, field: FieldId) -> Option<&[Value]> {
         self.documents
-            .slots
-            .get(doc as usize)
-            .and_then(Option::as_ref)
-            .and_then(|slot| slot.stored.get(field.index()))
-            .and_then(Option::as_ref)
-            .map(StoredValues::as_slice)
+            .slot(doc)?
+            .stored
+            .get(field.index())?
+            .as_ref()
+            .map(documents::StoredValues::as_slice)
     }
 
-    pub(crate) fn validation_error(&self, schema: &Schema) -> Option<String> {
-        if self.fields.len() != schema.fields().len()
-            || self.documents.slots.len() > u32::MAX as usize
-        {
-            return Some("field or document capacity mismatch".into());
+    #[inline]
+    pub(crate) fn field(&self, field: FieldId) -> Option<&FieldIndex> {
+        self.fields.get(field.index())
+    }
+
+    #[inline]
+    pub(crate) fn text_index(&self, field: FieldId) -> Option<&TextIndex> {
+        match self.field(field)? {
+            FieldIndex::Text(index) => Some(index),
+            _ => None,
         }
-        for doc in self.live_docs.iter() {
-            let Some(Some(slot)) = self.documents.slots.get(doc as usize) else {
-                return Some(format!("live document {doc} has no slot"));
+    }
+
+    /// Checks a decoded state against `schema` and its own invariants, then
+    /// rebuilds the lookup maps and recall tables. Everything later code
+    /// indexes by is verified before it is used, so an inconsistent state is
+    /// an error, never a panic.
+    pub(crate) fn validate_and_rebuild(&mut self, schema: &Schema) -> Result<(), String> {
+        let slots = self.documents.slots.len();
+        if self.fields.len() != schema.fields().len() || u32::try_from(slots).is_err() {
+            return Err("field or document capacity mismatch".into());
+        }
+        for (index, field) in self.fields.iter().zip(schema.fields()) {
+            if !index.matches(field) {
+                return Err(format!("field {} does not match the schema", field.name));
+            }
+            index.validate()?;
+        }
+        // Live documents and occupied slots are the same set: search reads the
+        // former, external ids (and so `highlight_values`) the latter.
+        let occupied = self.documents.slots.iter().flatten().count();
+        if occupied as u64 != self.live_docs.len() {
+            return Err("occupied document slots do not match live documents".into());
+        }
+        for doc in &self.live_docs {
+            let Some(slot) = self.documents.slot(doc) else {
+                return Err(format!("live document {doc} has no slot"));
             };
-            if self.documents.external_ids.get(&slot.external_id) != Some(&doc) {
-                return Some(format!("live document {doc} has inconsistent external id"));
-            }
             if slot.stored.len() != self.fields.len() {
-                return Some(format!("live document {doc} has inconsistent field state"));
+                return Err(format!("live document {doc} has inconsistent field state"));
             }
         }
-        None
-    }
-
-    pub(crate) fn rebuild_lookup_maps(&mut self) {
-        self.documents.external_ids = self
-            .documents
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(doc, slot)| {
-                slot.as_ref()
-                    .map(|slot| (slot.external_id.clone(), doc as DocId))
-            })
-            .collect();
+        let mut free = HashSet::with_capacity(self.documents.free.len());
+        for &doc in &self.documents.free {
+            if self.documents.slot(doc).is_some() || (doc as usize) >= slots || !free.insert(doc) {
+                return Err(format!("free document {doc} is in use"));
+            }
+        }
+        self.documents.rebuild_lookup_map();
         for field in &mut self.fields {
-            match field {
-                FieldIndex::Keyword(index) => index.rebuild_lookup_map(),
-                FieldIndex::Text(index) => index.rebuild_lookup_map(),
-                FieldIndex::I64(_) | FieldIndex::Bool(_) => {}
-            }
+            field.rebuild_lookup_map();
         }
+        // Every live document has its own external id.
+        if self.documents.external_ids.len() as u64 != self.live_docs.len() {
+            return Err("live documents have inconsistent external ids".into());
+        }
+        if !self.fields.iter().all(FieldIndex::lookup_is_complete) {
+            return Err("field term table has duplicate entries".into());
+        }
+        Ok(())
     }
 }

@@ -1,189 +1,76 @@
-use std::{cmp::Ordering, collections::BinaryHeap};
+//! Top-k selection and hit materialization.
+
+use std::cmp::Ordering;
+
+use roaring::RoaringBitmap;
 
 use crate::{
-    Error, FieldId, MemoryIndex, Result, Value,
+    MemoryIndex,
     index::{DocId, FieldIndex},
 };
 
-use super::{EvalResult, Highlight, Query, SearchHit, SearchOptions, Sort, SortOrder, SortValue};
+use super::{
+    SearchHit, SearchOptions, Sort, SortOrder, SortValue, eval::Scores, highlight::MatchedTerms,
+};
 
-impl MemoryIndex {
-    pub(super) fn collect_top_k(
-        &self,
-        evaluated: &EvalResult,
-        options: &SearchOptions,
-    ) -> Result<Vec<Candidate>> {
-        let size = options.offset.saturating_add(options.limit);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let sorts = effective_sorts(&options.sort);
-        let mut heap =
-            BinaryHeap::with_capacity(size.saturating_add(1).min(evaluated.docs.len() as usize));
-        for doc in evaluated.docs.iter() {
-            let candidate = self.candidate(doc, evaluated.scores[doc as usize], &sorts)?;
-            if let Some(after) = &options.after {
-                if after.len() != candidate.sort_values.len() {
-                    return Err(Error::InvalidQuery(
-                        "search-after value count does not match sort".into(),
-                    ));
-                }
-                if compare_sort_values(&candidate.sort_values, after, &sorts) != Ordering::Greater {
-                    continue;
-                }
-            }
-            heap.push(candidate);
-            if heap.len() > size {
-                heap.pop();
-            }
-        }
-        let mut candidates = heap.into_vec();
-        candidates.sort_by(|a, b| compare_candidates(a, b, &sorts));
-        Ok(candidates)
-    }
+/// A matching document and its score.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ranked {
+    doc: DocId,
+    score: f32,
+}
 
-    fn candidate(&self, doc: DocId, score: f32, sorts: &[Sort]) -> Result<Candidate> {
-        let id = self
-            .state
-            .external_id(doc)
-            .ok_or_else(|| Error::InvalidQuery("live document has no external id".into()))?
-            .to_owned();
-        let mut values = Vec::with_capacity(sorts.len());
-        for sort in sorts {
-            values.push(match sort {
-                Sort::ScoreDesc => SortValue::Score(score),
-                Sort::DocumentId => SortValue::String(id.clone()),
-                Sort::Field { field, .. } => match &self.state.fields[field.index()] {
-                    FieldIndex::Keyword(index) => index
-                        .sort_value(doc)
-                        .map(|value| SortValue::String(value.to_owned()))
-                        .unwrap_or(SortValue::Missing),
-                    FieldIndex::I64(index) => index
-                        .values
-                        .get(doc as usize)
-                        .and_then(|value| *value)
-                        .map(SortValue::I64)
-                        .unwrap_or(SortValue::Missing),
-                    FieldIndex::Bool(index) => index
-                        .values
-                        .get(doc as usize)
-                        .and_then(|value| *value)
-                        .map(SortValue::Bool)
-                        .unwrap_or(SortValue::Missing),
-                    FieldIndex::Text(_) => {
-                        return Err(Error::InvalidQuery("Text fields cannot be sorted".into()));
-                    }
-                },
-            });
-        }
-        Ok(Candidate {
-            doc,
-            id,
-            score,
-            sort_values: values,
-            sorts: sorts.to_vec(),
-        })
-    }
+/// A document's value for one sort, borrowed from the index.
+#[derive(Debug, Clone, Copy)]
+enum SortKey<'a> {
+    Score(f32),
+    Str(&'a str),
+    I64(i64),
+    Bool(bool),
+    Missing,
+}
 
-    pub(super) fn materialize_hit(
-        &self,
-        query: &Query,
-        candidate: Candidate,
-        options: &SearchOptions,
-    ) -> Result<SearchHit> {
-        let fields = options
-            .stored_fields
-            .iter()
-            .filter_map(|field| {
-                self.state
-                    .stored_values(candidate.doc, *field)
-                    .map(|values| (*field, values.to_vec()))
-            })
-            .collect();
-        let highlights = options
-            .highlight_fields
-            .iter()
-            .filter_map(|field| self.highlight(query, candidate.doc, *field))
-            .flatten()
-            .collect();
-        Ok(SearchHit {
-            id: candidate.id,
-            score: candidate.score,
-            fields,
-            sort_values: candidate.sort_values,
-            highlights,
-        })
-    }
-
-    fn highlight(&self, query: &Query, doc: DocId, field: FieldId) -> Option<Vec<Highlight>> {
-        let FieldIndex::Text(index) = &self.state.fields[field.index()] else {
-            return None;
-        };
-        let state = index.doc_states.get(doc as usize)?.as_ref()?;
-        let mut matched = Vec::new();
-        collect_text_queries(query, field, &mut matched);
-        let mut terms = Vec::new();
-        for (query, mode) in matched {
-            for token in self.query_tokens(query) {
-                terms.extend(
-                    super::evaluate::text_candidates(index, &token.term, *mode)
-                        .into_iter()
-                        .map(|(term, _, _)| term),
-                );
-            }
+impl<'a> From<&'a SortValue> for SortKey<'a> {
+    fn from(value: &'a SortValue) -> Self {
+        match value {
+            SortValue::Score(score) => Self::Score(*score),
+            SortValue::String(value) => Self::Str(value),
+            SortValue::I64(value) => Self::I64(*value),
+            SortValue::Bool(value) => Self::Bool(*value),
+            SortValue::Missing => Self::Missing,
         }
-        terms.sort_unstable();
-        terms.dedup();
-        let stored = self.state.stored_values(doc, field)?;
-        let mut highlights = Vec::new();
-        for (value_index, value) in state.values.iter().enumerate() {
-            let mut spans = Vec::new();
-            for term in &terms {
-                spans.extend(
-                    value
-                        .positions
-                        .iter()
-                        .filter(|entry| entry.term == *term)
-                        .map(|entry| (entry.start, entry.end)),
-                );
-                for derived in value.derived.iter().filter(|entry| entry.derived == *term) {
-                    let base_positions = value
-                        .positions
-                        .iter()
-                        .filter(|entry| entry.term == derived.base)
-                        .map(|entry| (entry.start, entry.end))
-                        .collect::<Vec<_>>();
-                    if !base_positions.is_empty() {
-                        spans.extend(base_positions);
-                    } else {
-                        spans.push(derived.span);
-                    }
-                }
-            }
-            spans.sort_unstable();
-            spans.dedup();
-            spans = merge_spans(spans);
-            if self.schema.position_encoding() == crate::PositionEncoding::Utf16
-                && let Some(Value::String(text)) = stored.get(value_index)
-            {
-                spans = spans
-                    .into_iter()
-                    .map(|(start, end)| (utf16_offset(text, start), utf16_offset(text, end)))
-                    .collect();
-            }
-            if !spans.is_empty() {
-                highlights.push(Highlight {
-                    field,
-                    value_index: value_index as u16,
-                    spans,
-                });
-            }
-        }
-        Some(highlights)
     }
 }
 
-fn effective_sorts(sorts: &[Sort]) -> Vec<Sort> {
+impl SortKey<'_> {
+    /// Ascending order; missing values last.
+    fn cmp(self, other: Self) -> Ordering {
+        match (self, other) {
+            (Self::Missing, Self::Missing) => Ordering::Equal,
+            (Self::Missing, _) => Ordering::Greater,
+            (_, Self::Missing) => Ordering::Less,
+            (Self::Score(a), Self::Score(b)) => a.total_cmp(&b),
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            (Self::I64(a), Self::I64(b)) => a.cmp(&b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(&b),
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn to_value(self) -> SortValue {
+        match self {
+            Self::Score(score) => SortValue::Score(score),
+            Self::Str(value) => SortValue::String(value.to_owned()),
+            Self::I64(value) => SortValue::I64(value),
+            Self::Bool(value) => SortValue::Bool(value),
+            Self::Missing => SortValue::Missing,
+        }
+    }
+}
+
+/// The requested sorts (score by default) with the document id as the final
+/// tie-breaker, so the order is total.
+pub(super) fn effective_sorts(sorts: &[Sort]) -> Vec<Sort> {
     let mut result = if sorts.is_empty() {
         vec![Sort::ScoreDesc]
     } else {
@@ -195,109 +82,136 @@ fn effective_sorts(sorts: &[Sort]) -> Vec<Sort> {
     result
 }
 
-#[derive(Debug)]
-pub(super) struct Candidate {
-    doc: DocId,
-    id: String,
-    score: f32,
-    sort_values: Vec<SortValue>,
-    sorts: Vec<Sort>,
-}
-
-impl PartialEq for Candidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.doc == other.doc
-    }
-}
-impl Eq for Candidate {}
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_candidates(self, other, &self.sorts)
-    }
-}
-
-fn compare_candidates(a: &Candidate, b: &Candidate, sorts: &[Sort]) -> Ordering {
-    compare_sort_values(&a.sort_values, &b.sort_values, sorts)
-}
-
-fn compare_sort_values(a: &[SortValue], b: &[SortValue], sorts: &[Sort]) -> Ordering {
-    for ((a, b), sort) in a.iter().zip(b).zip(sorts) {
-        let order = sort_value_order(a, b);
-        let order = match sort {
-            Sort::ScoreDesc
-            | Sort::Field {
-                order: SortOrder::Desc,
-                ..
-            } => order.reverse(),
-            _ => order,
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    Ordering::Equal
-}
-
-fn sort_value_order(a: &SortValue, b: &SortValue) -> Ordering {
-    match (a, b) {
-        (SortValue::Missing, SortValue::Missing) => Ordering::Equal,
-        (SortValue::Missing, _) => Ordering::Greater,
-        (_, SortValue::Missing) => Ordering::Less,
-        (SortValue::Score(a), SortValue::Score(b)) => a.total_cmp(b),
-        (SortValue::String(a), SortValue::String(b)) => a.cmp(b),
-        (SortValue::I64(a), SortValue::I64(b)) => a.cmp(b),
-        (SortValue::Bool(a), SortValue::Bool(b)) => a.cmp(b),
-        _ => Ordering::Equal,
-    }
-}
-
-fn collect_text_queries<'a>(
-    query: &'a Query,
-    field: FieldId,
-    output: &mut Vec<(&'a str, &'a crate::SearchMode)>,
-) {
-    match query {
-        Query::Text {
-            field: query_field,
-            query,
-            mode,
-        } if *query_field == field => output.push((query, mode)),
-        Query::Boolean {
-            must,
-            should,
-            must_not,
+const fn directed(order: Ordering, sort: &Sort) -> Ordering {
+    match sort {
+        Sort::ScoreDesc
+        | Sort::Field {
+            order: SortOrder::Desc,
             ..
-        } => {
-            for query in must.iter().chain(should).chain(must_not) {
-                collect_text_queries(query, field, output);
-            }
+        } => order.reverse(),
+        Sort::Field {
+            order: SortOrder::Asc,
+            ..
         }
-        Query::Boost { query, .. } => collect_text_queries(query, field, output),
-        _ => {}
+        | Sort::DocumentId => order,
     }
 }
 
-fn merge_spans(spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    let mut merged: Vec<(u32, u32)> = Vec::new();
-    for span in spans {
-        if let Some(last) = merged.last_mut()
-            && span.0 <= last.1
-        {
-            last.1 = last.1.max(span.1);
-        } else {
-            merged.push(span);
+impl MemoryIndex {
+    fn sort_key(&self, ranked: Ranked, sort: &Sort) -> SortKey<'_> {
+        let Ranked { doc, score } = ranked;
+        match sort {
+            Sort::ScoreDesc => SortKey::Score(score),
+            Sort::DocumentId => SortKey::Str(self.state.external_id(doc).unwrap_or_default()),
+            // `validate_search` and the schema guarantee a sortable, non-text
+            // field.
+            Sort::Field { field, .. } => match self.state.field(*field) {
+                Some(FieldIndex::Keyword(index)) => {
+                    index.sort_value(doc).map_or(SortKey::Missing, SortKey::Str)
+                }
+                Some(FieldIndex::I64(index)) => {
+                    index.values.get(doc).map_or(SortKey::Missing, SortKey::I64)
+                }
+                Some(FieldIndex::Bool(index)) => index
+                    .values
+                    .get(doc)
+                    .map_or(SortKey::Missing, SortKey::Bool),
+                Some(FieldIndex::Text(_)) | None => SortKey::Missing,
+            },
         }
     }
-    merged
-}
 
-fn utf16_offset(text: &str, byte: u32) -> u32 {
-    text[..(byte as usize).min(text.len())]
-        .encode_utf16()
-        .count() as u32
+    fn compare(&self, a: Ranked, b: Ranked, sorts: &[Sort]) -> Ordering {
+        sorts
+            .iter()
+            .map(|sort| directed(self.sort_key(a, sort).cmp(self.sort_key(b, sort)), sort))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    }
+
+    fn compare_after(&self, ranked: Ranked, after: &[SortValue], sorts: &[Sort]) -> Ordering {
+        sorts
+            .iter()
+            .zip(after)
+            .map(|(sort, after)| directed(self.sort_key(ranked, sort).cmp(after.into()), sort))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    }
+
+    /// The first `offset + limit` of `docs` in sort order (after the
+    /// search-after values, when given). Sort keys are read in place: only
+    /// returned hits are materialized.
+    pub(super) fn top_k(
+        &self,
+        docs: &RoaringBitmap,
+        scores: &Scores,
+        options: &SearchOptions,
+    ) -> Vec<Ranked> {
+        let size = options.offset.saturating_add(options.limit);
+        if size == 0 {
+            return Vec::new();
+        }
+        let sorts = effective_sorts(&options.sort);
+        let ranked = docs.iter().map(|doc| Ranked {
+            doc,
+            score: scores.get(doc),
+        });
+        // `validate_search` checked the search-after value count.
+        let mut ranked = match &options.after {
+            Some(after) => ranked
+                .filter(|&ranked| self.compare_after(ranked, after, &sorts).is_gt())
+                .collect::<Vec<_>>(),
+            None => ranked.collect::<Vec<_>>(),
+        };
+        let compare = |a: &Ranked, b: &Ranked| self.compare(*a, *b, &sorts);
+        if ranked.len() > size {
+            ranked.select_nth_unstable_by(size - 1, compare);
+            ranked.truncate(size);
+        }
+        // The document id makes the order total.
+        ranked.sort_unstable_by(compare);
+        ranked
+    }
+
+    /// Hits of the `ranked` documents past `options.offset`.
+    pub(super) fn hits(
+        &self,
+        ranked: Vec<Ranked>,
+        options: &SearchOptions,
+        highlight_terms: &MatchedTerms<'_>,
+    ) -> Vec<SearchHit> {
+        let sorts = effective_sorts(&options.sort);
+        ranked
+            .into_iter()
+            .skip(options.offset)
+            .map(|ranked| SearchHit {
+                id: self
+                    .state
+                    .external_id(ranked.doc)
+                    .unwrap_or_default()
+                    .to_owned(),
+                score: ranked.score,
+                fields: options
+                    .stored_fields
+                    .iter()
+                    .filter_map(|&field| {
+                        self.state
+                            .stored_values(ranked.doc, field)
+                            .map(|values| (field, values.to_vec()))
+                    })
+                    .collect(),
+                sort_values: sorts
+                    .iter()
+                    .map(|sort| self.sort_key(ranked, sort).to_value())
+                    .collect(),
+                highlights: highlight_terms
+                    .iter()
+                    .filter_map(|(field, matched)| {
+                        self.highlight(matched, ranked.doc, *field, None)
+                    })
+                    .flatten()
+                    .collect(),
+            })
+            .collect()
+    }
 }
