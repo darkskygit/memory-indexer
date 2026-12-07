@@ -1,16 +1,8 @@
 use std::collections::HashSet;
 
-use smol_str::SmolStr;
+use crate::{BatchResult, Document, MemoryIndex, Mutation, MutationResult, Query, Result};
 
-use crate::{
-    BatchResult, Document, Error, FieldType, MemoryIndex, Mutation, MutationResult, Result, Value,
-    pipeline::{DefaultTokenizer, Pipeline},
-};
-
-use super::{
-    DocId, DocumentSlot, FieldIndex, PreparedDocument, PreparedField, StoredValues,
-    text::{PreparedText, PreparedTextValue},
-};
+use super::{DocId, IndexState, documents::DocumentSlot, prepare::PreparedDocument};
 
 impl MemoryIndex {
     pub fn upsert(&mut self, document: Document) -> Result<MutationResult> {
@@ -20,251 +12,179 @@ impl MemoryIndex {
             .external_ids
             .contains_key(document.id.as_str());
         let prepared = self.prepare_document(document)?;
-        self.apply_prepared(prepared);
-        self.state.change_sequence += 1;
+        self.state.apply(prepared);
         Ok(MutationResult {
             inserted,
-            sequence: self.state.change_sequence,
+            sequence: self.state.bump_sequence(),
         })
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
-        let Some(doc) = self.state.documents.external_ids.get(id).copied() else {
-            return false;
-        };
-        if !self.remove_doc(doc, true) {
-            return false;
+        let deleted = self.state.delete(id);
+        if deleted {
+            self.state.bump_sequence();
         }
-        self.state.change_sequence += 1;
-        true
+        deleted
     }
 
+    /// Applies `mutations` in order as one change sequence. Every upsert is
+    /// validated first: an invalid document leaves the index untouched.
     pub fn apply_batch(&mut self, mutations: Vec<Mutation>) -> Result<BatchResult> {
-        let mut prepared = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
-            prepared.push(match mutation {
-                Mutation::Upsert(document) => {
-                    PreparedMutation::Upsert(self.prepare_document(document)?)
-                }
-                Mutation::Delete(id) => PreparedMutation::Delete(id),
-            });
-        }
+        let prepared = mutations
+            .into_iter()
+            .map(|mutation| {
+                Ok(match mutation {
+                    Mutation::Upsert(document) => {
+                        PreparedMutation::Upsert(self.prepare_document(document)?)
+                    }
+                    Mutation::Delete(id) => PreparedMutation::Delete(id),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut upserted = 0;
         let mut deleted = 0;
         for mutation in prepared {
             match mutation {
                 PreparedMutation::Upsert(document) => {
-                    self.apply_prepared(document);
+                    self.state.apply(document);
                     upserted += 1;
                 }
-                PreparedMutation::Delete(id) => {
-                    if let Some(doc) = self.state.documents.external_ids.get(id.as_str()).copied()
-                        && self.remove_doc(doc, true)
-                    {
-                        deleted += 1;
-                    }
-                }
+                PreparedMutation::Delete(id) => deleted += usize::from(self.state.delete(&id)),
             }
         }
-        if upserted > 0 || deleted > 0 {
-            self.state.change_sequence += 1;
+        Ok(self.finish_batch(upserted, deleted))
+    }
+
+    /// Atomically replaces every live document matching `query` with
+    /// `documents`: matched documents absent from `documents` are deleted, the
+    /// rest are upserted, as one change sequence. Validation errors leave the
+    /// index untouched. Typical use: replace all blocks of one page.
+    pub fn replace_by_query(
+        &mut self,
+        query: &Query,
+        documents: Vec<Document>,
+    ) -> Result<BatchResult> {
+        let prepared = documents
+            .into_iter()
+            .map(|document| self.prepare_document(document))
+            .collect::<Result<Vec<_>>>()?;
+        let matched = self.matching_docs(query)?;
+        let replacement_ids = prepared
+            .iter()
+            .map(|document| document.external_id.as_str())
+            .collect::<HashSet<_>>();
+        let stale = matched
+            .into_iter()
+            .filter(|&doc| {
+                !self
+                    .state
+                    .external_id(doc)
+                    .is_some_and(|id| replacement_ids.contains(id))
+            })
+            .collect::<Vec<_>>();
+        let deleted = stale
+            .into_iter()
+            .filter(|&doc| self.state.remove_doc(doc))
+            .count();
+        let upserted = prepared.len();
+        for document in prepared {
+            self.state.apply(document);
         }
-        Ok(BatchResult {
+        Ok(self.finish_batch(upserted, deleted))
+    }
+
+    /// Deletes every live document matching `query`; returns how many.
+    pub fn delete_by_query(&mut self, query: &Query) -> Result<usize> {
+        let deleted = self
+            .matching_docs(query)?
+            .into_iter()
+            .filter(|&doc| self.state.remove_doc(doc))
+            .count();
+        if deleted > 0 {
+            self.state.bump_sequence();
+        }
+        Ok(deleted)
+    }
+
+    fn finish_batch(&mut self, upserted: usize, deleted: usize) -> BatchResult {
+        if upserted > 0 || deleted > 0 {
+            self.state.bump_sequence();
+        }
+        BatchResult {
             upserted,
             deleted,
             sequence: self.state.change_sequence,
-        })
+        }
+    }
+}
+
+impl IndexState {
+    fn bump_sequence(&mut self) -> u64 {
+        self.change_sequence += 1;
+        self.change_sequence
     }
 
-    fn prepare_document(&self, document: Document) -> Result<PreparedDocument> {
-        if document.id.is_empty() {
-            return Err(Error::InvalidDocument("document id cannot be empty".into()));
-        }
-        let field_count = self.schema.fields().len();
-        let mut source = vec![None; field_count];
-        for (field, values) in document.fields {
-            let definition = self
-                .schema
-                .field(field)
-                .ok_or_else(|| Error::InvalidDocument(format!("unknown field id {}", field.0)))?;
-            if source[field.index()].is_some() {
-                return Err(Error::InvalidDocument(format!(
-                    "field {} occurs more than once",
-                    definition.name
-                )));
-            }
-            if values.is_empty() {
-                continue;
-            }
-            if !definition.options.multi_value && values.len() > 1 {
-                return Err(Error::InvalidDocument(format!(
-                    "field {} is single-value",
-                    definition.name
-                )));
-            }
-            for value in &values {
-                let valid = matches!(
-                    (&definition.field_type, value),
-                    (FieldType::Text(_), Value::String(_))
-                        | (FieldType::Keyword, Value::String(_))
-                        | (FieldType::I64, Value::I64(_))
-                        | (FieldType::Bool, Value::Bool(_))
-                );
-                if !valid {
-                    return Err(Error::InvalidDocument(format!(
-                        "value type does not match field {}",
-                        definition.name
-                    )));
-                }
-            }
-            source[field.index()] = Some(values);
-        }
-
-        let pipeline = match self.schema.dictionary() {
-            Some(dictionary) => {
-                Pipeline::new(DefaultTokenizer::for_documents().with_dictionary(dictionary.clone()))
-            }
-            None => Pipeline::document_pipeline(),
-        };
-        let mut stored = std::iter::repeat_with(|| None)
-            .take(field_count)
-            .collect::<Vec<_>>();
-        let mut indexed = Vec::with_capacity(field_count);
-        for field in self.schema.fields() {
-            let Some(values) = source[field.id.index()].take() else {
-                indexed.push(PreparedField::Missing);
-                continue;
-            };
-            let prepared = if !field.options.indexed && !field.options.sortable {
-                PreparedField::Missing
-            } else {
-                match field.field_type {
-                    FieldType::Text(_) => PreparedField::Text(PreparedText {
-                        values: values
-                            .iter()
-                            .map(|value| match value {
-                                Value::String(text) => PreparedTextValue {
-                                    tokens: pipeline.document_tokens(text).tokens,
-                                },
-                                _ => unreachable!(),
-                            })
-                            .collect(),
-                    }),
-                    FieldType::Keyword => {
-                        let mut unique = HashSet::new();
-                        let mut values = values
-                            .iter()
-                            .filter_map(|value| match value {
-                                Value::String(value) if unique.insert(value.as_str()) => {
-                                    Some(SmolStr::new(value))
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        values.sort();
-                        PreparedField::Keyword(values)
-                    }
-                    FieldType::I64 => match values[0] {
-                        Value::I64(value) => PreparedField::I64(value),
-                        _ => unreachable!(),
-                    },
-                    FieldType::Bool => match values[0] {
-                        Value::Bool(value) => PreparedField::Bool(value),
-                        _ => unreachable!(),
-                    },
-                }
-            };
-            indexed.push(prepared);
-            if field.options.stored {
-                stored[field.id.index()] = Some(StoredValues::new(values));
-            }
-        }
-        Ok(PreparedDocument {
-            external_id: SmolStr::new(document.id),
-            stored,
-            indexed,
-        })
-    }
-
-    fn apply_prepared(&mut self, prepared: PreparedDocument) {
-        let doc = if let Some(existing) = self
-            .state
-            .documents
+    fn delete(&mut self, id: &str) -> bool {
+        self.documents
             .external_ids
-            .get(&prepared.external_id)
+            .get(id)
             .copied()
-        {
-            assert!(
-                self.remove_doc(existing, false),
-                "external id {} points to empty document slot {existing}",
-                prepared.external_id
-            );
+            .is_some_and(|doc| self.remove_doc(doc))
+    }
+
+    fn apply(&mut self, prepared: PreparedDocument) {
+        let doc = if let Some(&existing) = self.documents.external_ids.get(&prepared.external_id) {
+            // Replaced in place, keeping its id mapping (a stale mapping to an
+            // empty slot is simply reused).
+            self.clear_slot(existing);
             existing
-        } else if let Some(reused) = self.state.documents.free.pop() {
+        } else if let Some(reused) = self.documents.free.pop() {
             reused
         } else {
-            self.state.documents.slots.len() as DocId
+            self.next_doc_id()
         };
         let capacity = doc as usize + 1;
-        if self.state.documents.slots.len() < capacity {
-            self.state.documents.slots.resize_with(capacity, || None);
+        if self.documents.slots.len() < capacity {
+            self.documents.slots.resize_with(capacity, || None);
         }
-        for field in &mut self.state.fields {
+        for (field, value) in self.fields.iter_mut().zip(prepared.indexed) {
             field.ensure_doc_capacity(capacity);
+            field.insert(doc, value);
         }
-
-        for (field, value) in self.state.fields.iter_mut().zip(prepared.indexed) {
-            match (field, value) {
-                (_, PreparedField::Missing) => {}
-                (FieldIndex::Text(index), PreparedField::Text(value)) => {
-                    index.insert(doc, value);
-                }
-                (FieldIndex::Keyword(index), PreparedField::Keyword(values)) => {
-                    index.insert(doc, &values);
-                }
-                (FieldIndex::I64(index), PreparedField::I64(value)) => {
-                    index.insert(doc, value);
-                }
-                (FieldIndex::Bool(index), PreparedField::Bool(value)) => {
-                    index.insert(doc, value);
-                }
-                _ => unreachable!("prepared field type was validated against schema"),
-            }
-        }
-        self.state.live_docs.insert(doc);
-        self.state
-            .documents
+        self.live_docs.insert(doc);
+        self.documents
             .external_ids
             .insert(prepared.external_id.clone(), doc);
-        self.state.documents.slots[doc as usize] = Some(DocumentSlot {
+        self.documents.slots[doc as usize] = Some(DocumentSlot {
             external_id: prepared.external_id,
             stored: prepared.stored,
         });
     }
 
-    pub(crate) fn remove_doc(&mut self, doc: DocId, release: bool) -> bool {
-        let Some(slot) = self
-            .state
-            .documents
-            .slots
-            .get_mut(doc as usize)
-            .and_then(Option::take)
-        else {
+    /// Document ids span the u32 range: an index never holds 2^32 slots.
+    #[allow(clippy::cast_possible_truncation)]
+    fn next_doc_id(&self) -> DocId {
+        self.documents.slots.len() as DocId
+    }
+
+    /// Removes a document from every index but keeps its external id mapped
+    /// to its slot, for an upsert to fill it again.
+    fn clear_slot(&mut self, doc: DocId) -> Option<DocumentSlot> {
+        let slot = self.documents.slots.get_mut(doc as usize)?.take()?;
+        for field in &mut self.fields {
+            field.remove(doc);
+        }
+        self.live_docs.remove(doc);
+        Some(slot)
+    }
+
+    /// Deletes a document, releasing its id for reuse.
+    pub(crate) fn remove_doc(&mut self, doc: DocId) -> bool {
+        let Some(slot) = self.clear_slot(doc) else {
             return false;
         };
-        for field in &mut self.state.fields {
-            match field {
-                FieldIndex::Text(index) => index.remove(doc),
-                FieldIndex::Keyword(index) => index.remove(doc),
-                FieldIndex::I64(index) => index.remove(doc),
-                FieldIndex::Bool(index) => index.remove(doc),
-            }
-        }
-        self.state.live_docs.remove(doc);
-        if release {
-            self.state.documents.external_ids.remove(&slot.external_id);
-            self.state.documents.free.push(doc);
-        }
+        self.documents.external_ids.remove(&slot.external_id);
+        self.documents.free.push(doc);
         true
     }
 }

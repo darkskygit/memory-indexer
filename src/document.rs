@@ -9,6 +9,36 @@ pub enum Value {
     Bool(bool),
 }
 
+impl Value {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::String(value) => value.capacity(),
+            Self::I64(_) | Self::Bool(_) => 0,
+        }
+    }
+}
+
 impl From<String> for Value {
     fn from(value: String) -> Self {
         Self::String(value)
@@ -40,6 +70,7 @@ pub struct Document {
 }
 
 impl Document {
+    #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -56,11 +87,10 @@ impl Document {
         field: FieldId,
         values: impl IntoIterator<Item = Value>,
     ) -> &mut Self {
-        let values = values.into_iter().collect::<Vec<_>>();
         if let Some((_, current)) = self.fields.iter_mut().find(|(id, _)| *id == field) {
             current.extend(values);
         } else {
-            self.fields.push((field, values));
+            self.fields.push((field, values.into_iter().collect()));
         }
         self
     }
