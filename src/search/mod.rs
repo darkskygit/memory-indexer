@@ -12,6 +12,7 @@ use roaring::RoaringBitmap;
 
 use crate::{Error, MemoryIndex, Result, Value, index::DocId, index::FieldIndex};
 
+pub use highlight::Highlighter;
 pub use query::{
     AggregationResult, Bucket, Highlight, Query, SearchHit, SearchMode, SearchOptions,
     SearchResult, Sort, SortOrder, SortValue, TermsAggregation,

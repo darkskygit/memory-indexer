@@ -101,6 +101,7 @@ Checkpoints written by this version use format 4 (zstd) or 5 (raw) with analyzer
 - `SearchMode::Hybrid`: one-pass recall over exact (1.0), pinyin (0.9 / 0.85 prefix), original prefix (0.8), in-term substring (0.75) and fuzzy (0.7) matches; unlike `Auto`, an exact hit does not hide prefix or pinyin matches (as-you-type search).
 
 - `MemoryIndex::highlight_values(query, id, field, values)`: highlights from text the caller keeps itself, so text fields do not have to be `stored`.
+- `MemoryIndex::highlighter(query, fields)`: resolves the terms a query recalls once; `Highlighter::highlight_values(id, field, values)` then highlights each document like `highlight_values` without evaluating the query again (many hits of one search).
 - `MemoryIndex::replace_by_query(query, documents)`: atomic replacement of all documents matching a query (e.g. all blocks of a page).
 - `MemoryIndex::memory_usage_bytes()` / `MemoryIndex::dead_term_count()`: memory watermark and dead-term counters for deciding when to call `optimize()`.
 
