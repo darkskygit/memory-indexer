@@ -13,11 +13,7 @@ pub enum SearchMode {
     Fuzzy,
     /// Try exact first, then pinyin and fuzzy fallbacks.
     Auto,
-    /// One pass over every recall path, ranked by weight: exact (1.0) >
-    /// pinyin (0.9 full / 0.85 prefix) > original prefix (0.8) > in-term
-    /// substring (0.75) > fuzzy (0.7 × similarity). Unlike `Auto`, an exact
-    /// hit does not suppress prefix/pinyin matches (`doc` also finds
-    /// `document`, `can` also finds 参考). Suited to as-you-type search.
+    /// Combine all enabled recall paths for as-you-type search.
     Hybrid,
 }
 
@@ -32,6 +28,7 @@ pub enum Query {
         field: FieldId,
         value: Value,
     },
+    /// Matches documents with a value in an indexed or sortable field.
     Exists(FieldId),
     All,
     Boolean {
@@ -101,6 +98,7 @@ pub enum SortValue {
 pub struct SearchOptions {
     pub limit: usize,
     pub offset: usize,
+    /// Sort values from the last hit. Use the same sort and a stable index across pages.
     pub after: Option<Vec<SortValue>>,
     pub sort: Vec<Sort>,
     pub stored_fields: Vec<FieldId>,
@@ -119,48 +117,4 @@ impl SearchOptions {
             highlight_fields: Vec::new(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Highlight {
-    pub field: FieldId,
-    pub value_index: u16,
-    pub spans: Vec<(u32, u32)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SearchHit {
-    pub id: String,
-    pub score: f32,
-    pub fields: Vec<(FieldId, Vec<Value>)>,
-    pub sort_values: Vec<SortValue>,
-    pub highlights: Vec<Highlight>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SearchResult {
-    pub total: usize,
-    pub hits: Vec<SearchHit>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TermsAggregation {
-    pub field: FieldId,
-    pub limit: usize,
-    pub offset: usize,
-    pub top_hits: Option<SearchOptions>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Bucket {
-    pub key: Value,
-    pub count: u64,
-    pub max_score: f32,
-    pub hits: Vec<SearchHit>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AggregationResult {
-    pub total: usize,
-    pub buckets: Vec<Bucket>,
 }

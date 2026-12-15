@@ -1,23 +1,18 @@
 //! Query validation and compilation into a [`Plan`]: every field resolved to
 //! its index, every text clause tokenized once.
 
-use std::cell::Cell;
-
 use roaring::RoaringBitmap;
 
 use crate::{
-    Error, FieldId, FieldType, MemoryIndex, Result, SearchMode,
-    analysis::{DICTIONARY_FREE_HAN, Token},
-    index::TextIndex,
+    Error, FieldId, FieldType, MemoryIndex, Result, SearchMode, analysis::Token, index::TextIndex,
 };
 
-use super::{Query, SearchOptions, Sort, collect::effective_sorts, text::han_unigram_fallback};
-
-/// Most tokens a text clause may have.
-pub(crate) const MAX_QUERY_TOKENS: usize = 64;
+use super::{
+    Query, SearchOptions, Sort, SortValue, collect::effective_sorts, recall::han_unigram_fallback,
+};
 
 /// A validated query bound to the index it was planned against.
-pub(crate) enum Plan<'a> {
+pub(super) enum Plan<'a> {
     All,
     /// Term and exists filters: the matching documents (`None`: no document).
     Docs(Option<&'a RoaringBitmap>),
@@ -26,47 +21,29 @@ pub(crate) enum Plan<'a> {
     Boost(Box<Plan<'a>>, f32),
 }
 
-pub(crate) struct BooleanPlan<'a> {
-    pub(crate) must_not: Vec<Plan<'a>>,
+pub(super) struct BooleanPlan<'a> {
+    pub(super) must_not: Vec<Plan<'a>>,
     /// `must` clauses without scores, evaluated first to narrow the rest.
-    pub(crate) must_filters: Vec<Plan<'a>>,
+    pub(super) must_filters: Vec<Plan<'a>>,
     /// `must` clauses with scores, in query order.
-    pub(crate) must_scored: Vec<Plan<'a>>,
-    pub(crate) should: Vec<Plan<'a>>,
+    pub(super) must_scored: Vec<Plan<'a>>,
+    pub(super) should: Vec<Plan<'a>>,
     /// `should` clauses a document has to match.
-    pub(crate) required: usize,
+    pub(super) required: usize,
 }
 
-pub(crate) struct TextClause<'a> {
-    pub(crate) field: FieldId,
-    pub(crate) index: &'a TextIndex,
-    pub(crate) mode: SearchMode,
-    pub(crate) tokens: Vec<Token>,
-    /// Dictionary-free single-character fallback tokens of a Han clause.
-    pub(crate) unigrams: Option<Vec<Token>>,
-    /// Whether evaluation took the single-character fallback, so highlighting
-    /// follows the tokens that actually matched.
-    pub(crate) fell_back: Cell<bool>,
-}
-
-impl TextClause<'_> {
-    /// Whether evaluating this clause can take the single-character fallback.
-    pub(crate) fn may_fall_back(&self) -> bool {
-        matches!(self.mode, SearchMode::Auto | SearchMode::Hybrid) && self.unigrams.is_some()
-    }
-
-    /// Tokens (and the mode) whose matches the clause's hits are built from.
-    pub(crate) fn matched_tokens(&self) -> (&[Token], SearchMode) {
-        match &self.unigrams {
-            Some(unigrams) if self.fell_back.get() => (unigrams, SearchMode::Exact),
-            _ => (&self.tokens, self.mode),
-        }
-    }
+pub(super) struct TextClause<'a> {
+    pub(super) field: FieldId,
+    pub(super) index: &'a TextIndex,
+    pub(super) mode: SearchMode,
+    pub(super) tokens: Vec<Token>,
+    /// Single-character fallback tokens of a Han clause.
+    pub(super) unigrams: Option<Vec<Token>>,
 }
 
 impl<'a> Plan<'a> {
     /// Whether the plan only filters (contributes no scores).
-    pub(crate) fn is_filter(&self) -> bool {
+    pub(super) fn is_filter(&self) -> bool {
         match self {
             Self::All | Self::Docs(_) => true,
             Self::Text(_) => false,
@@ -80,34 +57,11 @@ impl<'a> Plan<'a> {
                 .all(Plan::is_filter),
         }
     }
-
-    /// Text clauses of `field` that contribute matches, in query order.
-    /// `must_not` clauses are excluded: their terms are, by definition, absent
-    /// from returned documents.
-    pub(crate) fn text_clauses(&self, field: FieldId) -> Vec<&TextClause<'a>> {
-        fn collect<'p, 'a>(plan: &'p Plan<'a>, field: FieldId, out: &mut Vec<&'p TextClause<'a>>) {
-            match plan {
-                Plan::Text(clause) if clause.field == field => out.push(clause),
-                // Filters hold no text clauses, so `must_scored` keeps the
-                // query order of every text clause of `must`.
-                Plan::Boolean(plan) => {
-                    for plan in plan.must_scored.iter().chain(&plan.should) {
-                        collect(plan, field, out);
-                    }
-                }
-                Plan::Boost(plan, _) => collect(plan, field, out),
-                _ => {}
-            }
-        }
-        let mut clauses = Vec::new();
-        collect(self, field, &mut clauses);
-        clauses
-    }
 }
 
 impl MemoryIndex {
     /// Validates `query` and plans it against this index.
-    pub(crate) fn plan(&self, query: &Query) -> Result<Plan<'_>> {
+    pub(super) fn plan(&self, query: &Query) -> Result<Plan<'_>> {
         Ok(match query {
             Query::All => Plan::All,
             Query::Text { field, query, mode } => {
@@ -125,16 +79,9 @@ impl MemoryIndex {
                     .analyzer()
                     .query_tokens(query)
                     .ok_or_else(|| Error::InvalidQuery("query text is over 4 GiB".into()))?;
-                if tokens.len() > MAX_QUERY_TOKENS {
-                    return Err(Error::QueryTooLarge {
-                        limit: MAX_QUERY_TOKENS,
-                        actual: tokens.len(),
-                    });
-                }
-                let unigrams = if DICTIONARY_FREE_HAN {
-                    han_unigram_fallback(&tokens)
-                } else {
-                    None
+                let unigrams = match mode {
+                    SearchMode::Auto | SearchMode::Hybrid => han_unigram_fallback(&tokens),
+                    _ => None,
                 };
                 Plan::Text(TextClause {
                     field: *field,
@@ -142,7 +89,6 @@ impl MemoryIndex {
                     mode: *mode,
                     tokens,
                     unigrams,
-                    fell_back: Cell::new(false),
                 })
             }
             Query::Term { field, value } => {
@@ -151,12 +97,8 @@ impl MemoryIndex {
                     .field(*field)
                     .ok_or_else(|| Error::InvalidQuery("unknown term field".into()))?;
                 let valid = definition.options.indexed
-                    && matches!(
-                        (&definition.field_type, value),
-                        (FieldType::Keyword, crate::Value::String(_))
-                            | (FieldType::I64, crate::Value::I64(_))
-                            | (FieldType::Bool, crate::Value::Bool(_))
-                    );
+                    && !matches!(definition.field_type, FieldType::Text(_))
+                    && definition.accepts(value);
                 if !valid {
                     return Err(Error::InvalidQuery(
                         "Term query requires matching indexed Keyword/I64/Bool field".into(),
@@ -167,7 +109,10 @@ impl MemoryIndex {
             Query::Exists(field) => {
                 self.schema
                     .field(*field)
-                    .ok_or_else(|| Error::InvalidQuery("unknown exists field".into()))?;
+                    .filter(|field| field.options.indexed || field.options.sortable)
+                    .ok_or_else(|| {
+                        Error::InvalidQuery("Exists requires an indexed or sortable field".into())
+                    })?;
                 Plan::Docs(
                     self.state
                         .field(*field)
@@ -218,7 +163,7 @@ impl MemoryIndex {
     }
 
     /// Plans `query` and validates `options` for it.
-    pub(crate) fn validate_search(
+    pub(super) fn validate_search(
         &self,
         query: &Query,
         options: &SearchOptions,
@@ -230,10 +175,34 @@ impl MemoryIndex {
                     "offset and search-after are mutually exclusive".into(),
                 ));
             }
-            if after.len() != effective_sorts(&options.sort).len() {
+            let sorts = effective_sorts(&options.sort);
+            if after.len() != sorts.len() {
                 return Err(Error::InvalidQuery(
                     "search-after value count does not match sort".into(),
                 ));
+            }
+            for (sort, value) in sorts.iter().zip(after) {
+                let valid = match (sort, value) {
+                    (Sort::ScoreDesc, SortValue::Score(score)) => score.is_finite(),
+                    (Sort::DocumentId, SortValue::String(_)) => true,
+                    (Sort::Field { field, .. }, value) => {
+                        self.schema.field(*field).is_some_and(|f| {
+                            matches!(
+                                (&f.field_type, value),
+                                (_, SortValue::Missing)
+                                    | (FieldType::Keyword, SortValue::String(_))
+                                    | (FieldType::I64, SortValue::I64(_))
+                                    | (FieldType::Bool, SortValue::Bool(_))
+                            )
+                        })
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Error::InvalidQuery(
+                        "search-after value does not match sort".into(),
+                    ));
+                }
             }
         }
         for sort in &options.sort {
@@ -268,7 +237,7 @@ impl MemoryIndex {
         Ok(plan)
     }
 
-    pub(crate) fn validate_highlight_field(
+    pub(super) fn validate_highlight_field(
         &self,
         field: FieldId,
         require_stored: bool,

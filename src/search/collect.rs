@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::{
-    SearchHit, SearchOptions, Sort, SortOrder, SortValue, eval::Scores, highlight::MatchedTerms,
+    SearchHit, SearchOptions, Sort, SortOrder, SortValue, eval::MatchedTerms, scoring::Scores,
 };
 
 /// A matching document and its score.
@@ -106,17 +106,16 @@ impl MemoryIndex {
             // `validate_search` and the schema guarantee a sortable, non-text
             // field.
             Sort::Field { field, .. } => match self.state.field(*field) {
-                Some(FieldIndex::Keyword(index)) => {
-                    index.sort_value(doc).map_or(SortKey::Missing, SortKey::Str)
-                }
+                Some(FieldIndex::Keyword(index)) => index
+                    .sort_value(doc)
+                    .map_or(SortKey::Missing, |s| SortKey::Str(s)),
                 Some(FieldIndex::I64(index)) => {
-                    index.values.get(doc).map_or(SortKey::Missing, SortKey::I64)
+                    index.sort_value(doc).map_or(SortKey::Missing, SortKey::I64)
                 }
                 Some(FieldIndex::Bool(index)) => index
-                    .values
-                    .get(doc)
+                    .sort_value(doc)
                     .map_or(SortKey::Missing, SortKey::Bool),
-                Some(FieldIndex::Text(_)) | None => SortKey::Missing,
+                Some(FieldIndex::Text(_) | FieldIndex::MultiScalar(_)) | None => SortKey::Missing,
             },
         }
     }

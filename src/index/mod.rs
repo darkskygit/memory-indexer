@@ -1,10 +1,15 @@
-mod documents;
 mod field;
-pub(crate) mod maintenance;
+mod lexicon;
+mod maintenance;
 mod mutation;
 mod prepare;
-pub(crate) mod recall;
+mod scalar;
+mod store;
+#[cfg(test)]
+#[path = "../../tests/unit/index.rs"]
+mod tests;
 mod text;
+mod value;
 
 use std::collections::HashSet;
 
@@ -13,10 +18,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FieldId, Schema, Value};
 
-pub(crate) use documents::DocumentStore;
 pub(crate) use field::FieldIndex;
-pub(crate) use prepare::PreparedField;
-pub(crate) use text::{TextDocState, TextIndex, occurrences_of};
+pub use maintenance::OptimizeResult;
+pub use mutation::{BatchResult, Mutation, MutationResult};
+use prepare::PreparedField;
+use store::DocumentStore;
+pub(crate) use text::{TextDocState, TextIndex};
 
 pub(crate) type DocId = u32;
 pub(crate) type TermId = u32;
@@ -24,14 +31,26 @@ pub(crate) type TermId = u32;
 /// Everything an index holds besides its schema; the checkpoint payload.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct IndexState {
-    pub(crate) documents: DocumentStore,
-    pub(crate) fields: Vec<FieldIndex>,
-    pub(crate) live_docs: RoaringBitmap,
+    documents: DocumentStore,
+    fields: Vec<FieldIndex>,
+    live_docs: RoaringBitmap,
     pub(crate) change_sequence: u64,
     pub(crate) persisted_sequence: u64,
 }
 
 impl IndexState {
+    pub(crate) fn live_docs(&self) -> &RoaringBitmap {
+        &self.live_docs
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.documents.slots.len()
+    }
+
+    pub(crate) fn doc_id(&self, id: &str) -> Option<DocId> {
+        self.documents.external_ids.get(id).copied()
+    }
+
     pub(crate) fn new(schema: &Schema) -> Self {
         Self {
             documents: DocumentStore::default(),
@@ -66,7 +85,7 @@ impl IndexState {
             .stored
             .get(field.index())?
             .as_ref()
-            .map(documents::StoredValues::as_slice)
+            .map(store::StoredValues::as_slice)
     }
 
     #[inline]
@@ -82,20 +101,11 @@ impl IndexState {
         }
     }
 
-    /// Checks a decoded state against `schema` and its own invariants, then
-    /// rebuilds the lookup maps and recall tables. Everything later code
-    /// indexes by is verified before it is used, so an inconsistent state is
-    /// an error, never a panic.
+    /// Check cross-references before rebuilding derived lookup tables.
     pub(crate) fn validate_and_rebuild(&mut self, schema: &Schema) -> Result<(), String> {
         let slots = self.documents.slots.len();
         if self.fields.len() != schema.fields().len() || u32::try_from(slots).is_err() {
             return Err("field or document capacity mismatch".into());
-        }
-        for (index, field) in self.fields.iter().zip(schema.fields()) {
-            if !index.matches(field) {
-                return Err(format!("field {} does not match the schema", field.name));
-            }
-            index.validate()?;
         }
         // Live documents and occupied slots are the same set: search reads the
         // former, external ids (and so `highlight_values`) the latter.
@@ -116,6 +126,21 @@ impl IndexState {
             if self.documents.slot(doc).is_some() || (doc as usize) >= slots || !free.insert(doc) {
                 return Err(format!("free document {doc} is in use"));
             }
+        }
+        if occupied + free.len() != slots {
+            return Err("incomplete free list".into());
+        }
+        for (index, field) in self.fields.iter().zip(schema.fields()) {
+            if !index.matches(field) {
+                return Err(format!(
+                    "field {} does not match the schema (rebuild required)",
+                    field.name
+                ));
+            }
+            if !index.exists().is_subset(&self.live_docs) {
+                return Err(format!("field {} references deleted documents", field.name));
+            }
+            index.validate(slots)?;
         }
         self.documents.rebuild_lookup_map();
         for field in &mut self.fields {

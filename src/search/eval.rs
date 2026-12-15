@@ -1,190 +1,172 @@
 //! Evaluation of a [`Plan`] into matching documents and their scores.
 
-use std::collections::HashMap;
-
 use roaring::RoaringBitmap;
+use smol_str::SmolStr;
 
-use crate::index::DocId;
-
-use super::{
-    plan::{BooleanPlan, Plan},
-    text::evaluate_text,
+use crate::{
+    FieldId, SearchMode,
+    analysis::{TermDomain, Token},
+    index::{IndexState, TermId},
 };
 
-/// Per-document scores of an evaluated clause. Filters carry no scores at all,
-/// selective text queries a sparse map, broad ones a dense vector.
-#[derive(Debug)]
-pub(crate) enum Scores {
-    Zero,
-    Dense(Vec<f32>),
-    Sparse(HashMap<DocId, f32>),
+use super::{
+    plan::{BooleanPlan, Plan, TextClause},
+    recall::{TermCandidate, text_candidates},
+    scoring::{DocAccumulator, EvalResult, Scores, score_tokens},
+};
+
+/// A recalled term together with the query token that recalled it, used to
+/// narrow highlights to the part of the term the user actually typed.
+#[derive(Debug, Clone)]
+pub(super) struct MatchedTerm {
+    pub(super) term: TermId,
+    pub(super) domain: TermDomain,
+    pub(super) token: SmolStr,
 }
 
-impl Scores {
-    #[inline]
-    pub(crate) fn get(&self, doc: DocId) -> f32 {
-        match self {
-            Self::Zero => 0.0,
-            Self::Dense(scores) => scores.get(doc as usize).copied().unwrap_or_default(),
-            Self::Sparse(scores) => scores.get(&doc).copied().unwrap_or_default(),
-        }
-    }
+/// Matched terms of every highlighted field.
+pub(super) type MatchedTerms = Vec<(FieldId, Vec<MatchedTerm>)>;
 
-    fn scale(&mut self, docs: &RoaringBitmap, factor: f32) {
-        match self {
-            Self::Zero => {}
-            Self::Dense(scores) => {
-                for doc in docs {
-                    if let Some(score) = scores.get_mut(doc as usize) {
-                        *score *= factor;
-                    }
-                }
-            }
-            Self::Sparse(scores) => {
-                for score in scores.values_mut() {
-                    *score *= factor;
-                }
-            }
-        }
-    }
-
-    /// Adds `other`'s scores of `docs` into `self`.
-    fn add_from(&mut self, other: &Self, docs: &RoaringBitmap, capacity: usize) {
-        if matches!(other, Self::Zero) {
-            return;
-        }
-        if matches!(self, Self::Zero) {
-            *self = match other {
-                Self::Dense(_) => Self::Dense(vec![0.0; capacity]),
-                _ => Self::Sparse(HashMap::new()),
-            };
-        }
-        for doc in docs {
-            let value = other.get(doc);
-            if value == 0.0 {
-                continue;
-            }
-            match self {
-                Self::Zero => {}
-                Self::Dense(scores) => {
-                    if let Some(score) = scores.get_mut(doc as usize) {
-                        *score += value;
-                    }
-                }
-                Self::Sparse(scores) => *scores.entry(doc).or_insert(0.0) += value,
-            }
-        }
-    }
+pub(super) fn requested_fields(fields: &[FieldId]) -> MatchedTerms {
+    fields.iter().map(|&field| (field, Vec::new())).collect()
 }
 
-/// Per-document accumulator that is dense (indexed by doc id) when many
-/// documents are expected and sparse otherwise, so selective queries do not pay
-/// for an allocation proportional to the corpus.
-pub(crate) enum DocAccumulator<T> {
-    Dense { values: Vec<T>, touched: Vec<DocId> },
-    Sparse(HashMap<DocId, T>),
-}
-
-impl<T: Copy + Default + PartialEq> DocAccumulator<T> {
-    pub(crate) fn new(expected: usize, capacity: usize) -> Self {
-        if expected.saturating_mul(8) >= capacity {
-            Self::Dense {
-                values: vec![T::default(); capacity],
-                touched: Vec::new(),
-            }
-        } else {
-            Self::Sparse(HashMap::with_capacity(expected))
-        }
-    }
-
-    #[inline]
-    pub(crate) fn entry(&mut self, doc: DocId) -> Option<&mut T> {
-        match self {
-            Self::Dense { values, touched } => {
-                let value = values.get_mut(doc as usize)?;
-                if *value == T::default() {
-                    touched.push(doc);
-                }
-                Some(value)
-            }
-            Self::Sparse(values) => Some(values.entry(doc).or_default()),
-        }
-    }
-
-    pub(crate) fn for_each(&self, mut visit: impl FnMut(DocId, T)) {
-        match self {
-            Self::Dense { values, touched } => {
-                for &doc in touched {
-                    if let Some(&value) = values.get(doc as usize) {
-                        visit(doc, value);
-                    }
-                }
-            }
-            Self::Sparse(values) => {
-                for (&doc, &value) in values {
-                    visit(doc, value);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) struct EvalResult {
-    pub(crate) docs: RoaringBitmap,
-    pub(crate) scores: Scores,
-}
-
-impl EvalResult {
-    pub(crate) const fn filter(docs: RoaringBitmap) -> Self {
+impl MatchedTerm {
+    fn new(candidate: &TermCandidate, token: &str) -> Self {
         Self {
-            docs,
-            scores: Scores::Zero,
+            term: candidate.term,
+            domain: candidate.domain,
+            token: SmolStr::new(token),
         }
     }
+}
+
+fn evaluate_text(
+    clause: &TextClause<'_>,
+    allowed: &RoaringBitmap,
+    capacity: usize,
+    mut highlights: Option<&mut Vec<MatchedTerm>>,
+) -> EvalResult {
+    let index = clause.index;
+    let mut run = |tokens: &[Token], mode| {
+        let candidates = tokens
+            .iter()
+            .map(|token| text_candidates(index, &token.term, mode, allowed))
+            .collect::<Vec<_>>();
+        let result = score_tokens(index, tokens, &candidates, allowed, capacity);
+        if !result.docs.is_empty()
+            && let Some(out) = highlights.as_deref_mut()
+        {
+            for (token, terms) in tokens.iter().zip(candidates) {
+                out.extend(terms.iter().map(|term| MatchedTerm::new(term, &token.term)));
+            }
+        }
+        result
+    };
+    if clause.mode == SearchMode::Auto {
+        let exact = run(&clause.tokens, SearchMode::Exact);
+        if !exact.docs.is_empty() {
+            return exact;
+        }
+    }
+    let result = run(&clause.tokens, clause.mode);
+    if result.docs.is_empty()
+        && let Some(unigrams) = &clause.unigrams
+    {
+        return run(unigrams, SearchMode::Exact);
+    }
+    result
 }
 
 impl Plan<'_> {
+    pub(super) fn execute(
+        &self,
+        state: &IndexState,
+        highlights: &mut [(FieldId, Vec<MatchedTerm>)],
+    ) -> EvalResult {
+        self.evaluate(state.live_docs(), state.slot_count(), highlights)
+    }
+
     /// Evaluates the plan over `allowed` (a subset of the live documents).
     /// `capacity` is the number of document slots (dense score size).
-    pub(crate) fn evaluate(&self, allowed: &RoaringBitmap, capacity: usize) -> EvalResult {
+    fn evaluate(
+        &self,
+        allowed: &RoaringBitmap,
+        capacity: usize,
+        highlights: &mut [(FieldId, Vec<MatchedTerm>)],
+    ) -> EvalResult {
         match self {
             Self::All => EvalResult::filter(allowed.clone()),
             Self::Docs(docs) => {
                 EvalResult::filter(docs.map_or_else(RoaringBitmap::new, |docs| docs & allowed))
             }
-            Self::Text(clause) => evaluate_text(clause, allowed, capacity),
+            Self::Text(clause) => evaluate_text(
+                clause,
+                allowed,
+                capacity,
+                highlights
+                    .iter_mut()
+                    .find(|(field, _)| *field == clause.field)
+                    .map(|(_, out)| out),
+            ),
             Self::Boost(plan, factor) => {
-                let mut result = plan.evaluate(allowed, capacity);
+                let mut result = plan.evaluate(allowed, capacity, highlights);
                 result.scores.scale(&result.docs, *factor);
                 result
             }
-            Self::Boolean(plan) => plan.evaluate(allowed, capacity),
+            Self::Boolean(plan) => plan.evaluate(allowed, capacity, highlights),
         }
     }
 }
 
 impl BooleanPlan<'_> {
-    fn evaluate(&self, allowed: &RoaringBitmap, capacity: usize) -> EvalResult {
-        let mut docs = allowed.clone();
-        for plan in &self.must_not {
-            docs -= &plan.evaluate(&docs, capacity).docs;
+    fn evaluate(
+        &self,
+        allowed: &RoaringBitmap,
+        capacity: usize,
+        highlights: &mut [(FieldId, Vec<MatchedTerm>)],
+    ) -> EvalResult {
+        // Siblings choose their recall paths against a stable scope. Only
+        // structural filters narrow the input to the exclusion stage.
+        let mut scope = self
+            .must_filters
+            .iter()
+            .fold(None, |scope, plan| {
+                Some(
+                    plan.evaluate(scope.as_ref().unwrap_or(allowed), capacity, &mut [])
+                        .docs,
+                )
+            })
+            .unwrap_or_else(|| allowed.clone());
+        if !self.must_not.is_empty() {
+            let mut excluded = RoaringBitmap::new();
+            for plan in &self.must_not {
+                excluded |= plan.evaluate(&scope, capacity, &mut []).docs;
+            }
+            scope -= excluded;
         }
-        for plan in &self.must_filters {
-            docs &= plan.evaluate(&docs, capacity).docs;
-        }
-        let mut scores = Scores::Zero;
-        for plan in &self.must_scored {
-            let result = plan.evaluate(&docs, capacity);
-            docs &= &result.docs;
-            scores.add_from(&result.scores, &docs, capacity);
-        }
+        let EvalResult {
+            mut docs,
+            mut scores,
+        } = match self.must_scored.split_first() {
+            None => EvalResult::filter(scope),
+            Some((first, rest)) => {
+                let mut result = first.evaluate(&scope, capacity, highlights);
+                for plan in rest {
+                    let next = plan.evaluate(&scope, capacity, highlights);
+                    result.docs &= next.docs;
+                    result.scores.add_from(&next.scores, &result.docs, capacity);
+                }
+                result
+            }
+        };
         if self.should.is_empty() {
             return EvalResult { docs, scores };
         }
         let mut counts = DocAccumulator::<u16>::new(docs.len() as usize, capacity);
         let mut should_scores = Scores::Zero;
         for plan in &self.should {
-            let result = plan.evaluate(&docs, capacity);
+            let result = plan.evaluate(&docs, capacity, highlights);
             for doc in &result.docs {
                 if let Some(count) = counts.entry(doc) {
                     *count = count.saturating_add(1);

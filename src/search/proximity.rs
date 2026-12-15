@@ -2,8 +2,8 @@
 //! phrase, or a compact ordered cluster of them.
 
 use crate::{
-    analysis::Token,
-    index::{TermId, TextDocState, TextIndex, occurrences_of},
+    analysis::{TermDomain, Token},
+    index::{TermId, TextDocState, TextIndex},
 };
 
 /// Bonus tier of a literal phrase match, in units of the best plain score.
@@ -70,27 +70,29 @@ impl Phrase {
             return false;
         };
         state.values.iter().any(|value| {
-            let positions = &value.positions;
-            occurrences_of(positions, first).iter().any(|anchor| {
-                let mut previous_end = i64::from(anchor.span.end);
-                for &(term, gap) in self.steps.iter().skip(1) {
-                    let (low, high) = if gap <= 0 {
-                        (previous_end + gap, previous_end + gap)
-                    } else {
-                        (previous_end + 1, previous_end + gap + PHRASE_GAP_SLACK)
-                    };
-                    let candidates = occurrences_of(positions, term);
-                    let from =
-                        candidates.partition_point(|entry| i64::from(entry.span.start) < low);
-                    match candidates.get(from) {
-                        Some(next) if i64::from(next.span.start) <= high => {
-                            previous_end = i64::from(next.span.end);
+            value
+                .occurrences(TermDomain::Original, first)
+                .iter()
+                .any(|anchor| {
+                    let mut previous_end = i64::from(anchor.span.end);
+                    for &(term, gap) in self.steps.iter().skip(1) {
+                        let (low, high) = if gap <= 0 {
+                            (previous_end + gap, previous_end + gap)
+                        } else {
+                            (previous_end + 1, previous_end + gap + PHRASE_GAP_SLACK)
+                        };
+                        let candidates = value.occurrences(TermDomain::Original, term);
+                        let from =
+                            candidates.partition_point(|entry| i64::from(entry.span.start) < low);
+                        match candidates.get(from) {
+                            Some(next) if i64::from(next.span.start) <= high => {
+                                previous_end = i64::from(next.span.end);
+                            }
+                            _ => return false,
                         }
-                        _ => return false,
                     }
-                }
-                true
-            })
+                    true
+                })
         })
     }
 }
@@ -113,9 +115,9 @@ pub(super) fn cluster_tier(state: &TextDocState, ordered: &[OrderedToken]) -> f3
         let occurrences = ordered
             .iter()
             .map(|token| {
-                token
-                    .term
-                    .map_or(&[][..], |term| occurrences_of(&value.positions, term))
+                token.term.map_or(&[][..], |term| {
+                    value.occurrences(TermDomain::Original, term)
+                })
             })
             .collect::<Vec<_>>();
         // chains[i][o]: best (covered bytes, inserted bytes) of a chain ending

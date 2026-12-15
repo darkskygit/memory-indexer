@@ -32,7 +32,16 @@ jobs:
                   tool: nextest
 
             - name: Run tests
-              run: cargo nextest run --locked
+              run: |
+                  test_feature_set() {
+                      cargo nextest run --locked "$@"
+                      cargo test --locked --doc "$@"
+                  }
+
+                  test_feature_set
+                  test_feature_set --no-default-features
+                  test_feature_set --no-default-features --features pinyin
+                  test_feature_set --no-default-features --features checkpoint-zstd
 
             - name: Run benchmarks
               run: cargo bench --bench indexer --locked -- --output-format bencher | tee bench_output.txt

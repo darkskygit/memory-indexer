@@ -4,13 +4,11 @@ use std::collections::HashSet;
 use pinyin::{ToPinyin, ToPinyinMulti};
 
 use super::{
-    DICTIONARY_FREE_HAN, Span, TermDomain, Token,
+    Span, TermDomain, Token,
     script::{SegmentScript, char_bounds, is_cjk_char, is_kana, next_char, prev_char},
 };
 
-/// Longest Han run (characters) whose whole-run pinyin is derived.
-const MAX_CJK_SPAN_DERIVATION_CHARS: usize = 32;
-/// Window length (characters) for dictionary-free pinyin derivation.
+/// Window length (characters) for pinyin derivation.
 const PINYIN_WINDOW_CHARS: usize = 4;
 #[cfg(feature = "pinyin")]
 const MAX_PINYIN_VARIANTS: usize = 4;
@@ -18,13 +16,12 @@ const MAX_PINYIN_VARIANTS: usize = 4;
 const MAX_PINYIN_VARIANT_LEN: usize = 48;
 #[cfg(feature = "pinyin")]
 const MAX_POLYPHONIC_CHARS: usize = 4;
-#[cfg(feature = "pinyin")]
 const MAX_TOKEN_CHARS_FOR_PINYIN: usize = 16;
 
 /// Adds the pinyin readings of the Han parts of `text` after the Original
 /// `drafts` they belong to.
 ///
-/// Dictionary-free with `windows` (the field has prefix expansion), readings
+/// With `windows` (the field has prefix expansion), readings
 /// come from sliding windows over each Han run; otherwise from the tokens
 /// themselves plus each whole run.
 pub(super) fn with_variants(
@@ -38,7 +35,6 @@ pub(super) fn with_variants(
         .filter(|(script, ..)| *script == SegmentScript::Han)
         .map(|&(_, start, end)| (start, end))
         .collect::<Vec<_>>();
-    let windows = DICTIONARY_FREE_HAN && windows;
     let mut covered_runs = HashSet::new();
     let mut tokens = Vec::with_capacity(drafts.len() * 2);
     for draft in drafts {
@@ -49,7 +45,7 @@ pub(super) fn with_variants(
         }
         let derive = draft.term.chars().any(is_cjk_char)
             && !(windows && all_han)
-            && !(DICTIONARY_FREE_HAN && !windows && is_inner_unigram(&draft.term, span, &han_runs))
+            && !is_inner_unigram(&draft.term, span, &han_runs)
             && should_derive_for_span(text, span.range());
         let readings = if derive {
             variants(&draft.term)
@@ -64,7 +60,7 @@ pub(super) fn with_variants(
         let covered_by_windows = windows && push_window_variants(text, start..end, &mut tokens);
         if covered_runs.contains(&span)
             || covered_by_windows
-            || text[start..end].chars().count() > MAX_CJK_SPAN_DERIVATION_CHARS
+            || text[start..end].chars().count() > MAX_TOKEN_CHARS_FOR_PINYIN
             || !should_derive_for_span(text, start..end)
         {
             continue;
@@ -94,7 +90,7 @@ fn push_variants(readings: Vec<(String, String)>, span: Span, tokens: &mut Vec<T
     }
 }
 
-/// Dictionary-free mode: derives pinyin for a window of up to
+/// Derives pinyin for a window of up to
 /// `PINYIN_WINDOW_CHARS` characters starting at every character of the Han
 /// run. Every word of up to that many characters is then a pinyin prefix of
 /// some derived term, wherever it sits in a long sentence (`kehuduan` finds
@@ -122,7 +118,7 @@ fn push_window_variants(text: &str, run: std::ops::Range<usize>, tokens: &mut Ve
     chars <= PINYIN_WINDOW_CHARS
 }
 
-/// Dictionary-free mode without windows: pinyin comes from the bigram tokens
+/// Without prefix expansion, pinyin comes from the bigram tokens
 /// (plus the whole run). A single character that starts a bigram only adds
 /// very common one-syllable postings, so it is skipped; the last character of
 /// a run and lone characters keep their pinyin.
@@ -169,7 +165,6 @@ pub(crate) fn pinyin_prefix_char_count(
 
 #[cfg(feature = "pinyin")]
 pub(crate) fn pinyin_prefix_char_count(base: &str, query: &str, initials: bool) -> Option<usize> {
-    const MAX_CHARS: usize = 32;
     const MAX_STEPS: usize = 256;
 
     /// Depth-first match over per-character readings. `budget` caps the number
@@ -209,7 +204,7 @@ pub(crate) fn pinyin_prefix_char_count(base: &str, query: &str, initials: bool) 
     // past its first `query.len()` characters.
     let readings = base
         .chars()
-        .take(MAX_CHARS.min(query.len()))
+        .take(MAX_TOKEN_CHARS_FOR_PINYIN.min(query.len()))
         .map(|c| {
             let mut out: Vec<&'static str> = Vec::new();
             for value in c.to_pinyin_multi().into_iter().flatten().map(reading) {
@@ -308,36 +303,5 @@ fn single_variant(chars: &[char]) -> Option<(String, String)> {
 }
 
 #[cfg(all(test, feature = "pinyin"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prefix_char_count_handles_polyphones_and_budget() {
-        assert_eq!(
-            pinyin_prefix_char_count("移动端同步", "yidong", false),
-            Some(2)
-        );
-        assert_eq!(pinyin_prefix_char_count("移动端同步", "ydd", true), Some(3));
-        // 重 is zhong/chong, 行 is xing/hang: the matching readings are found.
-        assert_eq!(
-            pinyin_prefix_char_count("重庆银行", "chongqingyinhang", false),
-            Some(4)
-        );
-        assert_eq!(pinyin_prefix_char_count("重庆银行", "chongxx", false), None);
-        // A long run of polyphonic characters whose readings never reach the
-        // query's tail terminates within the step budget.
-        let dense = "行".repeat(32);
-        let query = "hang".repeat(31) + "zzz";
-        assert_eq!(pinyin_prefix_char_count(&dense, &query, false), None);
-    }
-
-    #[test]
-    fn variants_expand_polyphones_once() {
-        let readings = variants("重庆");
-        assert!(readings.iter().any(|(full, _)| full == "chongqing"));
-        assert!(readings.len() <= MAX_PINYIN_VARIANTS);
-        let mut unique = readings.clone();
-        unique.dedup();
-        assert_eq!(unique, readings);
-    }
-}
+#[path = "../../tests/unit/analysis/pinyin.rs"]
+mod tests;

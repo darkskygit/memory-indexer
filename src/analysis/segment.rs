@@ -1,18 +1,9 @@
-#[cfg(feature = "chinese-jieba")]
-use std::sync::LazyLock;
-
-#[cfg(feature = "chinese-jieba")]
-use jieba_rs::Jieba;
-
 use super::{
     Span, TokenSink,
     dictionary::ScriptDictionary,
     normalize::normalize_into,
     script::{SegmentScript, char_bounds},
 };
-
-#[cfg(feature = "chinese-jieba")]
-static JIEBA: LazyLock<Jieba> = LazyLock::new(Jieba::new);
 
 /// Tokenizes one script run starting at byte `base` of the analyzed text.
 /// `dictionary` is the run's script dictionary with its longest entry (chars).
@@ -38,23 +29,9 @@ pub(super) fn tokenize_run(
     }
 }
 
-/// Splits a Han run with the jieba dictionary (search mode).
-#[cfg(feature = "chinese-jieba")]
-fn tokenize_han(run: &str, base: usize, _query: bool, sink: &mut TokenSink) {
-    let bounds = char_bounds(run);
-    for token in JIEBA.tokenize(run, jieba_rs::TokenizeMode::Search, false) {
-        if let (Some(&start), Some(&end)) = (bounds.get(token.start), bounds.get(token.end))
-            && let Some(raw) = run.get(start..end)
-        {
-            normalize_into(raw, base + start, SegmentScript::Han, sink);
-        }
-    }
-}
-
-/// Indexes a Han run dictionary-free as unigrams plus overlapping bigrams. A
+/// Indexes a Han run as unigrams plus overlapping bigrams. A
 /// query run longer than one character emits only its bigrams, which keeps
 /// query token counts low while still matching every document bigram.
-#[cfg(not(feature = "chinese-jieba"))]
 fn tokenize_han(run: &str, base: usize, query: bool, sink: &mut TokenSink) {
     if query && run.chars().nth(1).is_some() {
         for window in char_bounds(run).windows(3) {

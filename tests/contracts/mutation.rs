@@ -72,3 +72,22 @@ fn memory_index_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<MemoryIndex>();
 }
+
+#[test]
+fn replacement_rejects_collisions_before_deleting_anything() {
+    let (mut index, _, g) = corpus();
+    let scope = Query::term(g, "A");
+    let sequence = index.change_sequence();
+    for docs in [
+        vec![Document::new("B")],
+        vec![Document::new("new"), Document::new("new")],
+    ] {
+        assert!(index.replace_by_query(&scope, docs).is_err());
+        assert_eq!(index.change_sequence(), sequence);
+        assert_eq!(index.len(), 2);
+        assert_eq!(
+            index.search(&scope, SearchOptions::new(0)).unwrap().total,
+            1
+        );
+    }
+}

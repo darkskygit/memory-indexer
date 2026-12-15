@@ -1,27 +1,25 @@
-use std::collections::HashSet;
-
 use smol_str::SmolStr;
 
 use crate::{Document, Error, Field, FieldType, MemoryIndex, Result, Value, analysis::Token};
 
-use super::documents::StoredValues;
+use super::store::StoredValues;
 
 /// A validated, tokenized document ready to be applied without failing.
 #[derive(Debug)]
-pub(crate) struct PreparedDocument {
-    pub(crate) external_id: SmolStr,
-    pub(crate) stored: Vec<Option<StoredValues>>,
-    pub(crate) indexed: Vec<PreparedField>,
+pub(super) struct PreparedDocument {
+    pub(super) external_id: SmolStr,
+    pub(super) stored: Vec<Option<StoredValues>>,
+    pub(super) indexed: Vec<PreparedField>,
 }
 
 /// What one field of a document contributes to its field index.
 #[derive(Debug)]
-pub(crate) enum PreparedField {
+pub(super) enum PreparedField {
     Missing,
     /// Tokens of every value.
     Text(Vec<Vec<Token>>),
-    /// Distinct values, sorted.
     Keyword(Vec<SmolStr>),
+    MultiScalar(Vec<Value>),
     I64(i64),
     Bool(bool),
 }
@@ -30,7 +28,7 @@ pub(crate) enum PreparedField {
 const MAX_TEXT_VALUES: usize = u16::MAX as usize;
 
 impl MemoryIndex {
-    pub(crate) fn prepare_document(&self, document: Document) -> Result<PreparedDocument> {
+    pub(super) fn prepare_document(&self, document: Document) -> Result<PreparedDocument> {
         if document.id.is_empty() {
             return Err(Error::InvalidDocument("document id cannot be empty".into()));
         }
@@ -74,17 +72,14 @@ impl MemoryIndex {
                             })
                             .collect::<Result<_>>()?,
                     ),
-                    FieldType::Keyword => {
-                        let mut unique = HashSet::new();
-                        let mut values = values
+                    FieldType::Keyword => PreparedField::Keyword(
+                        values
                             .iter()
                             .filter_map(Value::as_str)
-                            .filter(|value| unique.insert(*value))
                             .map(SmolStr::new)
-                            .collect::<Vec<_>>();
-                        values.sort_unstable();
-                        PreparedField::Keyword(values)
-                    }
+                            .collect(),
+                    ),
+                    _ if field.indexes_scalar_list() => PreparedField::MultiScalar(values.clone()),
                     FieldType::I64 => values
                         .iter()
                         .find_map(Value::as_i64)
@@ -118,15 +113,7 @@ fn check_values(field: &Field, values: &[Value]) -> Result<()> {
     if matches!(field.field_type, FieldType::Text(_)) && values.len() > MAX_TEXT_VALUES {
         return Err(invalid(field, "has more than 65535 values"));
     }
-    let valid = |value: &Value| {
-        matches!(
-            (&field.field_type, value),
-            (FieldType::Text(_) | FieldType::Keyword, Value::String(_))
-                | (FieldType::I64, Value::I64(_))
-                | (FieldType::Bool, Value::Bool(_))
-        )
-    };
-    if !values.iter().all(valid) {
+    if !values.iter().all(|value| field.accepts(value)) {
         return Err(Error::InvalidDocument(format!(
             "value type does not match field {}",
             field.name

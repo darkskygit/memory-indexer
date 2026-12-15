@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "../tests/unit/checkpoint.rs"]
+mod tests;
+
 use std::fmt;
 
 use crate::{Error, MemoryIndex, Result, Schema, index::IndexState};
@@ -29,29 +33,25 @@ pub enum CheckpointCodec {
 /// Compile-time analyzer identity: the features that change which postings
 /// are produced for a text (low byte) and the analyzer revision (above it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AnalyzerSignature(pub(crate) u32);
+struct AnalyzerSignature(u32);
 
 impl AnalyzerSignature {
-    const CHINESE_JIEBA: u32 = 1;
     const PINYIN: u32 = 1 << 1;
     const FEATURE_MASK: u32 = 0xff;
     /// Bumped whenever tokenization, derivation or the payload layout changes
     /// the state produced for the same documents.
-    pub(crate) const REVISION: u32 = 3;
+    const REVISION: u32 = 3;
 
     /// The signature of this build.
-    pub(crate) const fn current() -> Self {
+    const fn current() -> Self {
         let mut features = 0;
-        if cfg!(feature = "chinese-jieba") {
-            features |= Self::CHINESE_JIEBA;
-        }
         if cfg!(feature = "pinyin") {
             features |= Self::PINYIN;
         }
         Self(features | (Self::REVISION << 8))
     }
 
-    pub(crate) const fn revision(self) -> u32 {
+    const fn revision(self) -> u32 {
         self.0 >> 8
     }
 }
@@ -59,20 +59,7 @@ impl AnalyzerSignature {
 impl fmt::Display for AnalyzerSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let features = self.0 & Self::FEATURE_MASK;
-        let names = [
-            (Self::CHINESE_JIEBA, "chinese-jieba"),
-            (Self::PINYIN, "pinyin"),
-        ]
-        .into_iter()
-        .filter(|(bit, _)| features & bit != 0)
-        .map(|(_, name)| name)
-        .collect::<Vec<_>>();
-        if names.is_empty() {
-            f.write_str("no analyzer features")?;
-        } else {
-            f.write_str(&names.join("+"))?;
-        }
-        write!(f, " (revision {})", self.revision())
+        write!(f, "revision {}, features {features:#04x}", self.revision())
     }
 }
 
@@ -144,7 +131,7 @@ impl MemoryIndex {
         self.encode_checkpoint(codec, AnalyzerSignature::current())
     }
 
-    pub(crate) fn encode_checkpoint(
+    fn encode_checkpoint(
         &self,
         codec: CheckpointCodec,
         signature: AnalyzerSignature,
@@ -185,9 +172,6 @@ impl MemoryIndex {
 
     pub fn from_checkpoint(expected_schema: Schema, bytes: &[u8]) -> Result<Self> {
         let (header, payload) = Header::parse(bytes)?;
-        // A checkpoint is a rebuildable cache: every other format (including the
-        // unsigned ones of 0.4.x) cannot prove its postings match this build's
-        // analyzer.
         let raw = match header.version {
             VERSION_ZSTD_SIGNED => false,
             VERSION_RAW_SIGNED => true,
@@ -237,6 +221,8 @@ impl MemoryIndex {
         Ok(Self::from_parts(expected_schema, state))
     }
 
+    /// Acknowledge a durable snapshot of this index. The caller controls
+    /// publication order and must prevent stale writes to shared storage.
     pub fn mark_checkpoint_persisted(&mut self, sequence: u64) -> Result<()> {
         if sequence > self.state.change_sequence {
             return Err(Error::CheckpointSequenceInFuture {
@@ -271,7 +257,6 @@ fn decode_payload(payload: &[u8]) -> Result<IndexState> {
     Ok(decoded)
 }
 
-/// zstd level used for checkpoints (fast; checkpoints are rebuildable caches).
 #[cfg(feature = "checkpoint-zstd")]
 const ZSTD_LEVEL: i32 = 1;
 /// Upper bound on a decoded checkpoint payload.
@@ -280,16 +265,12 @@ const MAX_DECODED_PAYLOAD: usize = 1 << 30;
 
 #[cfg(feature = "checkpoint-zstd")]
 fn compress_zstd(encoded: &[u8]) -> Result<Vec<u8>> {
-    // Symmetric with decoding: never write a zstd checkpoint this version
-    // would refuse to read back.
     if encoded.len() > MAX_DECODED_PAYLOAD {
         return Err(Error::Codec(format!(
             "checkpoint payload of {} bytes exceeds the {MAX_DECODED_PAYLOAD}-byte zstd limit; use CheckpointCodec::Raw",
             encoded.len()
         )));
     }
-    // No Frame_Content_Size: decoders then grow their output with the blocks
-    // that really decode instead of reserving a size taken from the header.
     let config = zstd_rs::CompressionConfig {
         level: ZSTD_LEVEL,
         content_size: false,
@@ -309,12 +290,9 @@ fn decode_zstd_payload(payload: &[u8]) -> Result<IndexState> {
     decode_payload(&decode_zstd_bytes(payload)?)
 }
 
-/// Decodes the single zstd frame of a checkpoint payload. Checkpoint frames
-/// never carry a content size: `zstd-rs` would reserve and zero-fill a declared
-/// size before decoding a block, so such frames are refused. Without it the
-/// output only grows with decoded blocks, bounded by `MAX_DECODED_PAYLOAD`.
+/// Decode one frame with bounded output and no header-driven preallocation.
 #[cfg(feature = "checkpoint-zstd")]
-pub(crate) fn decode_zstd_bytes(payload: &[u8]) -> Result<Vec<u8>> {
+fn decode_zstd_bytes(payload: &[u8]) -> Result<Vec<u8>> {
     let invalid = |error: zstd_rs::Error| Error::InvalidCheckpoint(error.to_string());
     if zstd_rs::FrameHeader::parse(payload)
         .map_err(invalid)?
@@ -326,8 +304,6 @@ pub(crate) fn decode_zstd_bytes(payload: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let mut decoded = Vec::new();
-    // Exactly one frame: `decompress` would go on to decode any frame
-    // concatenated after it.
     let consumed = zstd_rs::Decompressor::new()
         .decompress_frame(payload, None, MAX_DECODED_PAYLOAD, &mut decoded)
         .map_err(invalid)?;

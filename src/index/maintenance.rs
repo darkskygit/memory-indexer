@@ -40,12 +40,12 @@ impl MemoryIndex {
 
 /// Approximate bytes of a `HashMap<K, V>` with `capacity` (entries plus one
 /// control byte each).
-pub(crate) const fn hash_map_bytes<K, V>(capacity: usize) -> usize {
+pub(super) const fn hash_map_bytes<K, V>(capacity: usize) -> usize {
     capacity * (std::mem::size_of::<K>() + std::mem::size_of::<V>() + 1)
 }
 
 /// Heap bytes of a `SmolStr` (short strings are stored inline).
-pub(crate) fn smol_heap(value: &SmolStr) -> usize {
+pub(super) fn smol_heap(value: &SmolStr) -> usize {
     if value.is_heap_allocated() {
         value.len()
     } else {

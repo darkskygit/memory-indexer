@@ -1,28 +1,15 @@
 # memory-indexer
 
-In-memory multilingual full-text indexer with pinyin-first search, prefix and fuzzy recall—built for chat memory, note-taking, or local knowledge bases.
+An in-memory full-text search index for Rust.
 
 ## Highlights
 
-- [x] Out-of-the-box CJK support
-
-    - [x] chinese and pinyin fuzzy search
-
-    - [x] japanese/korean n-grams with custom dictionaries
-
-    - [x] mixed-script text supported
-
-- [x] Ranking and routing
-
-    - [x] BM25 with minimum-should-match
-
-    - [x] ASCII queries auto-route exact → pinyin → fuzzy
-
-    - [x] non-ASCII uses 2/3-gram + Levenshtein fuzzy
-
-- [x] Highlight-friendly offsets: UTF-8/UTF-16 positions supported
-- [x] Index snapshots: compressed binary format for persistence and fast loading
-- [x] Pluggable dictionaries: inject or train Japanese/Hangul dictionaries for better tokenization
+- **Multilingual search.** Search mixed-language text, Chinese characters, full pinyin and initials. Supply or train dictionaries for Japanese kana and Korean Hangul.
+- **Typo tolerance and ranking.** Combine exact, prefix, substring and fuzzy matches. BM25 ranks results, with bonuses for phrases and nearby terms in query order when positions are enabled.
+- **Structured queries.** Combine required, optional and excluded clauses, boost individual clauses and filter by keyword, integer or boolean values.
+- **Result navigation.** Sort by score or field, page through hits with a cursor and group results by keyword with optional top hits per group.
+- **Highlighting.** Get UTF-8 byte or UTF-16 code unit ranges for text stored in the index or supplied by your application.
+- **Index updates and snapshots.** Apply atomic batches, replace documents by query and restore from raw or zstd-compressed checkpoints.
 
 ## Quick start
 
@@ -54,8 +41,6 @@ for (id, text) in [
     index.upsert(document)?;
 }
 
-// `Auto` tries exact terms first, then pinyin (`nihao`, `nhsj`) and fuzzy
-// recall; `Hybrid` ranks every recall path in one pass (as-you-type search).
 let mut options = SearchOptions::new(10);
 options.highlight_fields = vec![content];
 let query = Query::boolean(
@@ -78,38 +63,29 @@ assert_eq!(restored.len(), 2);
 # Ok::<(), memory_indexer::Error>(())
 ```
 
+## Search
+
+Use `SearchMode::Auto` to try exact matches first. For as-you-type search, `SearchMode::Hybrid` also returns matches from other enabled paths. For example, with prefix search enabled, typing `doc` finds both `doc` and `document` even when an exact match exists.
+
+Use `highlight_values` for text stored outside the index. For a page of results, build one `highlighter` and reuse it across hits.
+
 ## Cargo features
 
-| feature | default | effect |
-| --- | --- | --- |
-| `checkpoint-zstd` | on | zstd-compressed checkpoints (RFC 8878) via the pure-Rust `zstd-rs`: no C toolchain, works on `wasm32-unknown-unknown`, frames interoperate with the reference zstd. Without it checkpoints are written uncompressed (`CheckpointCodec::Raw`) and zstd checkpoints are rejected with an error. |
-| `pinyin` | on | pinyin full/initial derivation (only the `plain` reading table is compiled in). |
-| `chinese-jieba` | off | optional jieba dictionary segmentation for Chinese (adds the jieba dictionary and a C toolchain dependency through `include-flate`/`zstd-sys`). Without it Han text is indexed dictionary-free as unigrams + bigrams, ranked with ordered-cluster tiers and a single-character fallback. |
+Both features are enabled by default.
 
-The default build is pure Rust and compiles for `wasm32-unknown-unknown` as is:
+| Feature | Effect |
+| --- | --- |
+| `pinyin` | Index full readings and initials on fields configured with `with_pinyin()`. |
+| `checkpoint-zstd` | Compress checkpoints with zstd. The decoded payload limit is 1 GiB. Use `CheckpointCodec::Raw` for larger snapshots. |
 
-```toml
-memory-indexer = "*"
-# opt into dictionary segmentation (native targets with a C toolchain):
-# memory-indexer = { version = "*", features = ["chinese-jieba"] }
-```
+## Persistence
 
-Checkpoints written by this version use format 4 (zstd) or 5 (raw) with analyzer revision 3. They no longer persist the n-gram/prefix recall tables (rebuilt on load) and record an analyzer signature (`chinese-jieba` / `pinyin` features plus an analyzer revision): restoring a checkpoint into a build with a different analyzer fails with an `analyzer mismatch (rebuild required)` error instead of silently mixing differently tokenized postings. Their zstd frames omit the content-size field, so decoding grows its output with the blocks that really decode (at most 1 GiB) and never preallocates a size taken from the header; frames that declare a content size are refused. Checkpoints are a rebuildable cache: other formats (including the unsigned format 1 of 0.4.x) are refused with a `rebuild required` error.
-
-## Client APIs
-
-- `SearchMode::Hybrid`: one-pass recall over exact (1.0), pinyin (0.9 / 0.85 prefix), original prefix (0.8), in-term substring (0.75) and fuzzy (0.7) matches; unlike `Auto`, an exact hit does not hide prefix or pinyin matches (as-you-type search).
-
-- `MemoryIndex::highlight_values(query, id, field, values)`: highlights from text the caller keeps itself, so text fields do not have to be `stored`.
-- `MemoryIndex::highlighter(query, fields)`: resolves the terms a query recalls once; `Highlighter::highlight_values(id, field, values)` then highlights each document like `highlight_values` without evaluating the query again (many hits of one search).
-- `MemoryIndex::replace_by_query(query, documents)`: atomic replacement of all documents matching a query (e.g. all blocks of a page).
-- `MemoryIndex::memory_usage_bytes()` / `MemoryIndex::dead_term_count()`: memory watermark and dead-term counters for deciding when to call `optimize()`.
+Restore checkpoints with the same schema and analyzer settings. Publish snapshots in sequence order and call `mark_checkpoint_persisted` after the write succeeds.
 
 ## Development
 
--   Tests: `cargo test`
--   Benchmarks: `cargo bench`
+Run `cargo test` for the test suite and `cargo bench --bench indexer` for benchmarks. The mixed-field benchmarks measure batch insertion and Chinese search with highlighting over 1,024 documents. Stride 1 fills every field. Stride 5 fills every fifth field, rotating the starting column per row.
 
 ## License
 
-> AGPL-3.0-or-later
+AGPL-3.0-or-later

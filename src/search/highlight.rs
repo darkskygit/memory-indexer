@@ -1,28 +1,14 @@
-use smol_str::SmolStr;
-
 use crate::{
     Error, FieldId, MemoryIndex, PositionEncoding, Result, Value,
     analysis::{Span, TermDomain, locate_normalized, pinyin_prefix_char_count},
-    index::{DocId, TermId, TextIndex},
+    index::{DocId, TextIndex},
 };
 
 use super::{
-    Highlight, Query, SearchOptions,
-    plan::{Plan, TextClause},
-    text::text_candidates,
+    Highlight, Query,
+    eval::{MatchedTerm, MatchedTerms, requested_fields},
+    plan::Plan,
 };
-
-/// A recalled term together with the query token that recalled it, used to
-/// narrow highlights to the part of the term the user actually typed.
-#[derive(Debug, Clone)]
-pub(super) struct MatchedTerm {
-    term: TermId,
-    domain: TermDomain,
-    token: SmolStr,
-}
-
-/// Matched terms of every highlighted field.
-pub(super) type MatchedTerms = Vec<(FieldId, Vec<MatchedTerm>)>;
 
 /// Highlights of one query over many documents. It resolves the terms the
 /// query recalls once, so highlighting each document only reads its postings.
@@ -107,13 +93,13 @@ impl MemoryIndex {
         values: &[&str],
     ) -> Result<Option<DocId>> {
         // External ids only map live documents.
-        let Some(doc) = self.state.documents.external_ids.get(id).copied() else {
+        let Some(doc) = self.state.doc_id(id) else {
             return Ok(None);
         };
         let expected = self
             .state
             .text_index(field)
-            .and_then(|index| index.doc_states.get(doc as usize)?.as_ref())
+            .and_then(|index| index.doc_state(doc))
             .map_or(0, |state| state.values.len());
         if values.len() != expected {
             return Err(Error::InvalidQuery(format!(
@@ -124,27 +110,10 @@ impl MemoryIndex {
         Ok(Some(doc))
     }
 
-    /// Terms `plan` recalls in each of `fields`. Only queries with a clause
-    /// that can take the dictionary-free single-character fallback need it
-    /// decided; they are evaluated over the whole index once, exactly like
-    /// `search` does, so highlights match a search hit's. Everything else
-    /// (Exact, non-Han, jieba builds) skips it.
     fn resolve_highlight_terms(&self, plan: &Plan<'_>, fields: &[FieldId]) -> MatchedTerms {
-        let clauses: Vec<_> = fields
-            .iter()
-            .map(|&field| (field, plan.text_clauses(field)))
-            .collect();
-        if clauses
-            .iter()
-            .flat_map(|(_, clauses)| clauses)
-            .any(|clause| clause.may_fall_back())
-        {
-            plan.evaluate(&self.state.live_docs, self.state.documents.slots.len());
-        }
-        clauses
-            .into_iter()
-            .map(|(field, clauses)| (field, matched_terms(&clauses)))
-            .collect()
+        let mut matched = requested_fields(fields);
+        plan.execute(&self.state, &mut matched);
+        matched
     }
 
     pub(super) fn highlight(
@@ -155,7 +124,7 @@ impl MemoryIndex {
         external: Option<&[&str]>,
     ) -> Option<Vec<Highlight>> {
         let index = self.state.text_index(field)?;
-        let state = index.doc_states.get(doc as usize)?.as_ref()?;
+        let state = index.doc_state(doc)?;
         if matched.is_empty() {
             return Some(Vec::new());
         }
@@ -201,38 +170,6 @@ impl MemoryIndex {
     }
 }
 
-/// Terms of every highlighted field the query recalls, resolved once per
-/// search and shared by every hit's highlighting.
-pub(super) fn highlight_plan(plan: &Plan<'_>, options: &SearchOptions) -> MatchedTerms {
-    options
-        .highlight_fields
-        .iter()
-        .map(|&field| (field, matched_terms(&plan.text_clauses(field))))
-        .collect()
-}
-
-fn matched_terms(clauses: &[&TextClause<'_>]) -> Vec<MatchedTerm> {
-    let mut matched = Vec::new();
-    for clause in clauses {
-        let (tokens, mode) = clause.matched_tokens();
-        for token in tokens {
-            matched.extend(
-                text_candidates(clause.index, &token.term, mode)
-                    .into_iter()
-                    .map(|candidate| MatchedTerm {
-                        term: candidate.term,
-                        domain: candidate.domain,
-                        token: SmolStr::new(&token.term),
-                    }),
-            );
-        }
-    }
-    matched
-}
-
-/// Narrows an Original-domain position to the literal occurrence of the query
-/// token (prefix or in-term substring matches); exact and fuzzy matches keep
-/// the whole token.
 fn narrow_original(
     index: &TextIndex,
     matched: &MatchedTerm,
@@ -240,11 +177,7 @@ fn narrow_original(
     span: Span,
 ) -> (u32, u32) {
     let whole = (span.start, span.end);
-    if index
-        .terms
-        .get(matched.term as usize)
-        .is_some_and(|term| term.as_str() == matched.token.as_str())
-    {
+    if index.term_text(matched.term) == Some(matched.token.as_str()) {
         return whole;
     }
     let Some(slice) = raw.and_then(|raw| raw.get(span.range())) else {
@@ -317,17 +250,5 @@ fn utf16_spans(text: &str, spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utf16_spans_handle_surrogates_and_cjk() {
-        let text = "😀 Quasar 移动端同步 C#";
-        let quasar = text.find("Quasar").unwrap_or_default() as u32;
-        let han = text.find("移动").unwrap_or_default() as u32;
-        assert_eq!(
-            utf16_spans(text, &[(quasar, quasar + 6), (han, han + 6)]),
-            vec![(3, 9), (10, 12)]
-        );
-    }
-}
+#[path = "../../tests/unit/search/highlight.rs"]
+mod tests;

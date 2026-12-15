@@ -13,28 +13,28 @@ use super::{
 /// Document slots by internal id, with the external id mapping and the ids
 /// freed for reuse.
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct DocumentStore {
-    pub(crate) slots: Vec<Option<DocumentSlot>>,
+pub(super) struct DocumentStore {
+    pub(super) slots: Vec<Option<DocumentSlot>>,
     #[serde(skip, default)]
-    pub(crate) external_ids: HashMap<SmolStr, DocId>,
-    pub(crate) free: Vec<DocId>,
+    pub(super) external_ids: HashMap<SmolStr, DocId>,
+    pub(super) free: Vec<DocId>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct DocumentSlot {
-    pub(crate) external_id: SmolStr,
-    pub(crate) stored: Vec<Option<StoredValues>>,
+pub(super) struct DocumentSlot {
+    pub(super) external_id: SmolStr,
+    pub(super) stored: Vec<Option<StoredValues>>,
 }
 
 /// Stored values of one field; a single value avoids the `Vec` allocation.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum StoredValues {
+pub(super) enum StoredValues {
     One(Value),
     Many(Vec<Value>),
 }
 
 impl StoredValues {
-    pub(crate) fn new(mut values: Vec<Value>) -> Self {
+    pub(super) fn new(mut values: Vec<Value>) -> Self {
         if values.len() == 1
             && let Some(value) = values.pop()
         {
@@ -44,7 +44,7 @@ impl StoredValues {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[Value] {
+    pub(super) fn as_slice(&self) -> &[Value] {
         match self {
             Self::One(value) => std::slice::from_ref(value),
             Self::Many(values) => values,
@@ -54,18 +54,18 @@ impl StoredValues {
 
 impl DocumentStore {
     #[inline]
-    pub(crate) fn slot(&self, doc: DocId) -> Option<&DocumentSlot> {
+    pub(super) fn slot(&self, doc: DocId) -> Option<&DocumentSlot> {
         self.slots.get(doc as usize)?.as_ref()
     }
 
-    pub(crate) fn rebuild_lookup_map(&mut self) {
+    pub(super) fn rebuild_lookup_map(&mut self) {
         self.external_ids = (0..)
             .zip(&self.slots)
             .filter_map(|(doc, slot)| Some((slot.as_ref()?.external_id.clone(), doc)))
             .collect();
     }
 
-    pub(crate) fn memory_usage_bytes(&self) -> usize {
+    pub(super) fn memory_usage_bytes(&self) -> usize {
         use std::mem::size_of;
         let mut bytes = self.slots.capacity() * size_of::<Option<DocumentSlot>>();
         for slot in self.slots.iter().flatten() {

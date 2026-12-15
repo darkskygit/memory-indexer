@@ -1,10 +1,10 @@
 [package]
 name = "memory-indexer"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["DarkSky <darksky2048@gmail.com>"]
 license = "AGPL-3.0-or-later"
-include = ["src/**/*", "benches/**/*", "README.md"]
+include = ["src/**/*", "benches/**/*", "tests/**/*", "README.md"]
 repository = "https://github.com/darkskygit/memory-indexer"
 keywords = ["search", "index", "in-memory", "full-text", "fuzzy"]
 description = "An in-memory full-text fuzzy search indexer."
@@ -13,7 +13,6 @@ readme = "README.md"
 [dependencies]
 bincode = { version = "2.0.1", features = ["serde"] }
 crc32fast = "1"
-jieba-rs = { version = "0.8", optional = true }
 pinyin = { version = "0.11", default-features = false, features = [
   "plain",
   "heteronym",
@@ -33,10 +32,6 @@ default = ["checkpoint-zstd", "pinyin"]
 # toolchain, wasm32-ready). Without it checkpoints are written uncompressed and
 # zstd checkpoints are rejected with a clear error.
 checkpoint-zstd = ["dep:zstd-rs"]
-# Optional jieba dictionary segmentation for Chinese (pulls a C toolchain via
-# include-flate -> zstd). Off by default: Han text is indexed dictionary-free as
-# unigrams + bigrams.
-chinese-jieba = ["dep:jieba-rs"]
 # Pinyin full/initial derivation for Chinese text.
 pinyin = ["dep:pinyin"]
 

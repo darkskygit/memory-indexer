@@ -1,6 +1,7 @@
 //! End-to-end behaviour of the public API.
 
-use crate::*;
+use super::{full_text, ids};
+use memory_indexer::*;
 
 struct Fixture {
     schema: Schema,
@@ -15,11 +16,7 @@ fn fixture(encoding: PositionEncoding) -> Fixture {
     let workspace = builder.keyword("workspace", FieldOptions::indexed_stored().multi_value());
     let content = builder.text(
         "content",
-        TextOptions::multilingual()
-            .with_pinyin()
-            .with_prefix()
-            .with_fuzzy()
-            .with_positions(),
+        full_text(),
         FieldOptions::indexed_stored().multi_value(),
     );
     let rank = builder.i64("rank", FieldOptions::indexed_stored().sortable());
@@ -40,10 +37,6 @@ fn document(fixture: &Fixture, id: &str, workspace: &str, content: &str, rank: i
     document.add(fixture.rank, rank);
     document.add(fixture.active, true);
     document
-}
-
-fn ids(result: SearchResult) -> Vec<String> {
-    result.hits.into_iter().map(|hit| hit.id).collect()
 }
 
 #[test]
@@ -68,7 +61,7 @@ fn multilingual_and_pinyin_semantics() {
         cases.extend([
             ("chinese-full", "你好世界", "nihao", SearchMode::Auto),
             ("chinese-initial", "你好世界", "nhs", SearchMode::Auto),
-            ("polyphonic", "重庆银行", "chongqing", SearchMode::Auto),
+            ("polyphonic", "校长", "xiaozhang", SearchMode::Auto),
         ]);
     }
     for (id, text, query, mode) in cases {
@@ -83,7 +76,7 @@ fn multilingual_and_pinyin_semantics() {
                 SearchOptions::new(10),
             )
             .unwrap();
-        assert_eq!(ids(result), vec![id], "case {id}");
+        assert_eq!(ids(&result), vec![id], "case {id}");
     }
 }
 
@@ -98,7 +91,7 @@ fn keyword_is_exact_case_sensitive_and_deduplicated() {
         .upsert(document(&fixture, "two", "workspace-2", "search", 2))
         .unwrap();
     assert_eq!(
-        ids(index
+        ids(&index
             .search(
                 &Query::term(fixture.workspace, "workspace-1"),
                 SearchOptions::new(10)
@@ -186,13 +179,13 @@ fn boolean_top_k_fields_highlight_and_search_after() {
     let mut offset_options = options.clone();
     offset_options.offset = 1;
     assert_eq!(
-        ids(index.search(&query, offset_options).unwrap()),
+        ids(&index.search(&query, offset_options).unwrap()),
         vec!["b"]
     );
     let mut second_options = options;
     second_options.after = Some(first.hits[0].sort_values.clone());
     assert_eq!(
-        ids(index.search(&query, second_options).unwrap()),
+        ids(&index.search(&query, second_options).unwrap()),
         vec!["b"]
     );
 }
@@ -316,4 +309,25 @@ fn full_upsert_removes_fields_and_invalid_batch_is_atomic() {
         1_101
     );
     index.checkpoint().unwrap();
+}
+
+#[test]
+fn invalid_cursors_and_unsearchable_exists_are_rejected() {
+    let mut b = Schema::builder();
+    let f = b.keyword("stored", FieldOptions::new().stored());
+    let index = MemoryIndex::new(b.build().unwrap());
+    assert!(
+        index
+            .search(&Query::Exists(f), SearchOptions::new(10))
+            .is_err()
+    );
+    for after in [
+        vec![SortValue::Missing, SortValue::String("id".into())],
+        vec![SortValue::Score(f32::NAN), SortValue::String("id".into())],
+        vec![SortValue::Score(1.), SortValue::Bool(false)],
+    ] {
+        let mut options = SearchOptions::new(10);
+        options.after = Some(after);
+        assert!(index.search(&Query::All, options).is_err());
+    }
 }

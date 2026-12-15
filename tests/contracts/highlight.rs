@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn assert_top(index: &MemoryIndex, fixture: &Fixture, query: &str, expected: &[(u32, u32)]) {
+    let result = search(index, fixture, query);
+    let top = result
+        .hits
+        .first()
+        .unwrap_or_else(|| panic!("no hit for {query}"));
+    assert_eq!(top.id, "sample", "top hit for {query}: {:?}", ids(&result));
+    assert_eq!(spans(&top.highlights), expected, "highlight for {query}");
+}
+
 #[test]
 fn literal_prefix_substring_and_utf16_highlights() {
     let (fixture, index) = semantic_index();
@@ -80,10 +90,7 @@ fn highlight_values_requires_every_value_and_counts_utf16() {
     let second = "😀 quasar 😀";
     let mut document = Document::new("multi");
     document.add(fixture.workspace, "w1");
-    document.add_values(
-        fixture.content,
-        [crate::Value::from(first), crate::Value::from(second)],
-    );
+    document.add_values(fixture.content, [Value::from(first), Value::from(second)]);
     index.upsert(document).unwrap();
     let query = Query::text(fixture.content, "quasar", SearchMode::Auto);
     let highlights = index
@@ -100,9 +107,8 @@ fn highlight_values_requires_every_value_and_counts_utf16() {
     );
 }
 
-/// Dictionary-free fallback hits highlight the single characters that matched,
+/// Fallback hits highlight the single characters that matched,
 /// both in search results and through `highlight_values`, in UTF-16 and bytes.
-#[cfg(not(feature = "chinese-jieba"))]
 #[test]
 fn unigram_fallback_hits_are_highlighted() {
     let text = "😀块级锚固点";
@@ -161,7 +167,6 @@ fn unigram_fallback_hits_are_highlighted() {
 /// `highlight_values` decides the fallback over the whole index, like `search`:
 /// in an OR query where another block answers the text clause, a block that
 /// only matches through the other clause gets no content highlight in either.
-#[cfg(not(feature = "chinese-jieba"))]
 #[test]
 fn highlight_values_matches_search_for_or_queries() {
     let text = "😀块级锚固点";
@@ -267,5 +272,35 @@ fn highlighter_matches_highlight_values() {
         }
         let query = Query::text(fixture.content, "quasar", SearchMode::Auto);
         assert!(index.highlighter(&query, &[fixture.workspace]).is_err());
+    }
+}
+
+#[test]
+fn filtered_recall_and_highlights_ignore_other_workspaces() {
+    let (mut index, t, g) = corpus();
+    for n in 0..150 {
+        let mut doc = Document::new(n.to_string());
+        doc.add(t, format!("doa{n}")).add(g, "A");
+        index.upsert(doc).unwrap();
+    }
+    for (term, mode) in [("doc", SearchMode::Auto), ("do", SearchMode::Hybrid)] {
+        let q = Query::boolean(
+            vec![Query::term(g, "B"), Query::text(t, term, mode)],
+            vec![],
+            vec![],
+        );
+        let mut options = SearchOptions::new(10);
+        options.highlight_fields.push(t);
+        let result = index.search(&q, options).unwrap();
+        assert_eq!(result.total, 1);
+        let hit = &result.hits[0];
+        assert_eq!(hit.id, "B");
+        assert!(!hit.highlights.is_empty());
+        assert_eq!(
+            index
+                .highlight_values(&q, "B", t, &["块级评论锚点 target document"])
+                .unwrap(),
+            hit.highlights
+        );
     }
 }

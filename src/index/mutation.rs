@@ -1,8 +1,25 @@
-use std::collections::HashSet;
+use crate::{Document, MemoryIndex, Query, Result};
 
-use crate::{BatchResult, Document, MemoryIndex, Mutation, MutationResult, Query, Result};
+use super::{DocId, IndexState, prepare::PreparedDocument, store::DocumentSlot};
 
-use super::{DocId, IndexState, documents::DocumentSlot, prepare::PreparedDocument};
+#[derive(Debug, Clone)]
+pub enum Mutation {
+    Upsert(Document),
+    Delete(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutationResult {
+    pub inserted: bool,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchResult {
+    pub upserted: usize,
+    pub deleted: usize,
+    pub sequence: u64,
+}
 
 impl MemoryIndex {
     pub fn upsert(&mut self, document: Document) -> Result<MutationResult> {
@@ -55,10 +72,8 @@ impl MemoryIndex {
         Ok(self.finish_batch(upserted, deleted))
     }
 
-    /// Atomically replaces every live document matching `query` with
-    /// `documents`: matched documents absent from `documents` are deleted, the
-    /// rest are upserted, as one change sequence. Validation errors leave the
-    /// index untouched. Typical use: replace all blocks of one page.
+    /// Atomically replaces the matching documents. New IDs are allowed.
+    /// IDs must be unique and cannot overwrite documents outside the match set.
     pub fn replace_by_query(
         &mut self,
         query: &Query,
@@ -68,20 +83,23 @@ impl MemoryIndex {
             .into_iter()
             .map(|document| self.prepare_document(document))
             .collect::<Result<Vec<_>>>()?;
-        let matched = self.matching_docs(query)?;
-        let replacement_ids = prepared
-            .iter()
-            .map(|document| document.external_id.as_str())
-            .collect::<HashSet<_>>();
-        let stale = matched
-            .into_iter()
-            .filter(|&doc| {
-                !self
-                    .state
-                    .external_id(doc)
-                    .is_some_and(|id| replacement_ids.contains(id))
-            })
-            .collect::<Vec<_>>();
+        let mut stale = self.matching_docs(query)?;
+        let mut seen = std::collections::HashSet::with_capacity(prepared.len());
+        for document in &prepared {
+            if !seen.insert(&document.external_id) {
+                return Err(crate::Error::InvalidDocument(
+                    "duplicate replacement ID".into(),
+                ));
+            }
+            if let Some(&id) = self.state.documents.external_ids.get(&document.external_id)
+                && !stale.remove(id)
+            {
+                return Err(crate::Error::InvalidDocument(format!(
+                    "replacement ID {} is outside the match set",
+                    document.external_id
+                )));
+            }
+        }
         let deleted = stale
             .into_iter()
             .filter(|&doc| self.state.remove_doc(doc))
@@ -179,7 +197,7 @@ impl IndexState {
     }
 
     /// Deletes a document, releasing its id for reuse.
-    pub(crate) fn remove_doc(&mut self, doc: DocId) -> bool {
+    pub(super) fn remove_doc(&mut self, doc: DocId) -> bool {
         let Some(slot) = self.clear_slot(doc) else {
             return false;
         };

@@ -4,20 +4,21 @@ mod analysis;
 mod checkpoint;
 mod document;
 mod error;
+#[cfg(test)]
+#[path = "../tests/contracts/fixtures.rs"]
+mod fixtures;
 mod index;
 mod schema;
 mod search;
-#[cfg(test)]
-mod tests;
 
 pub use analysis::{
     DictionaryConfig, DictionaryLanguage, DictionaryTrainingConfig, ScriptDictionary,
     train_dictionary_config, train_dictionary_for_language,
 };
 pub use checkpoint::{Checkpoint, CheckpointCodec};
-pub use document::{BatchResult, Document, Mutation, MutationResult, Value};
+pub use document::{Document, Value};
 pub use error::{Error, Result};
-pub use index::maintenance::OptimizeResult;
+pub use index::{BatchResult, Mutation, MutationResult, OptimizeResult};
 pub use schema::{
     Field, FieldId, FieldOptions, FieldType, PositionEncoding, Schema, SchemaBuilder, TextOptions,
 };
@@ -63,11 +64,11 @@ impl MemoryIndex {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        usize::try_from(self.state.live_docs.len()).unwrap_or(usize::MAX)
+        usize::try_from(self.state.live_docs().len()).unwrap_or(usize::MAX)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.state.live_docs.is_empty()
+        self.state.live_docs().is_empty()
     }
 }

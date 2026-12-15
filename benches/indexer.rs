@@ -1,10 +1,11 @@
+mod support;
+
 use std::{
     hint::black_box,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use memory_indexer::{
     Document, FieldId, FieldOptions, MemoryIndex, Mutation, PositionEncoding, Query, Schema,
     SearchMode, SearchOptions, Sort, SortOrder, TermsAggregation, TextOptions,
@@ -335,24 +336,95 @@ fn cpu_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn mixed_fields(c: &mut Criterion) {
+    const ROWS: usize = 1_024;
+    for (width, stride) in [(4, 1), (32, 1), (32, 5)] {
+        let schema = support::schema(width);
+        let batch: Vec<_> = (0..ROWS)
+            .map(|row| Mutation::Upsert(support::document(&schema, row, stride)))
+            .collect();
+        let case = format!("{width}_fields_stride_{stride}");
+        c.bench_function(&format!("batch_insert/{case}"), |b| {
+            b.iter_batched(
+                || (MemoryIndex::new(schema.clone()), batch.clone()),
+                |(mut index, mutations)| {
+                    index.apply_batch(mutations).unwrap();
+                    index
+                },
+                BatchSize::PerIteration,
+            )
+        });
+        let mut index = MemoryIndex::new(schema.clone());
+        index.apply_batch(batch).unwrap();
+        let fields: Vec<_> = schema
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.field_type, memory_indexer::FieldType::Text(_)))
+            .map(|field| field.id)
+            .collect();
+        let query = Query::boolean(
+            vec![],
+            fields
+                .iter()
+                .map(|&field| Query::text(field, "全文搜索", SearchMode::Exact))
+                .collect(),
+            vec![],
+        );
+        let mut options = SearchOptions::new(20);
+        options.highlight_fields = fields;
+        let result = index.search(&query, options.clone()).unwrap();
+        assert_eq!(result.hits.len(), options.limit);
+        assert!(result.hits.iter().all(|hit| !hit.highlights.is_empty()));
+        c.bench_function(&format!("han_search_highlight/{case}"), |b| {
+            b.iter(|| black_box(index.search(&query, options.clone()).unwrap()))
+        });
+    }
+}
+
+fn fuzzy_after_edits(c: &mut Criterion) {
+    let mut builder = Schema::builder();
+    let field = builder.text(
+        "body",
+        TextOptions::multilingual().with_fuzzy(),
+        FieldOptions::new().indexed(),
+    );
+    let schema = builder.build().unwrap();
+    let query = Query::text(field, "quasr", SearchMode::Fuzzy);
+    for edits in [0, 10_000] {
+        let mut index = MemoryIndex::new(schema.clone());
+        for step in 0..=edits {
+            let mut doc = Document::new("note");
+            doc.add(
+                field,
+                format!("quasar quartz variant{}", (edits - step) % 36),
+            );
+            index.upsert(doc).unwrap();
+        }
+        let run = || index.search(&query, SearchOptions::new(10)).unwrap();
+        assert_eq!(run().total, 1);
+        c.bench_function(&format!("fuzzy_after_edits/{edits}"), |b| {
+            b.iter(|| black_box(run()))
+        });
+    }
+}
+
 fn benchmark(c: &mut Criterion) {
     write_report();
     if std::env::var_os("MEMORY_INDEXER_REPORT_ONLY").is_some() {
         return;
     }
+    mixed_fields(c);
+    fuzzy_after_edits(c);
     let (_, fields, index) = build(DOCUMENTS);
-    let index = Arc::new(index);
     let options = search_options(fields);
     for (name, text) in [("broad", "distributed search"), ("selective", "sequence17")] {
-        let index = Arc::clone(&index);
         let query = query(fields, text);
-        let options = options.clone();
-        c.bench_function(name, move |bench| {
+        assert!(index.search(&query, options.clone()).unwrap().total > 0);
+        c.bench_function(name, |bench| {
             bench.iter(|| black_box(index.search(&query, options.clone()).unwrap().hits.len()))
         });
     }
-    let index = Arc::clone(&index);
-    c.bench_function("keyword_exact", move |bench| {
+    c.bench_function("keyword_exact", |bench| {
         bench.iter(|| {
             black_box(
                 index

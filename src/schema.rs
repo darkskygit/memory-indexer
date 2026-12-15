@@ -133,12 +133,70 @@ pub struct Field {
     pub options: FieldOptions,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct Schema(SerializedSchema);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Schema {
+#[serde(rename = "Schema")]
+struct SerializedSchema {
     fields: Vec<Field>,
     position_encoding: PositionEncoding,
     dictionary: Option<DictionaryConfig>,
     fingerprint: [u8; 32],
+}
+
+impl<'de> Deserialize<'de> for Schema {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        SerializedSchema::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl TryFrom<SerializedSchema> for Schema {
+    type Error = Error;
+
+    fn try_from(raw: SerializedSchema) -> Result<Self> {
+        let mut builder = SchemaBuilder {
+            position_encoding: raw.position_encoding,
+            dictionary: raw.dictionary,
+            ..Default::default()
+        };
+        for field in raw.fields {
+            if builder.push(field.name, field.field_type, field.options) != field.id {
+                return Err(Error::InvalidSchema(
+                    "field ID does not match its position".into(),
+                ));
+            }
+        }
+        let schema = builder.build()?;
+        if schema.fingerprint() != raw.fingerprint {
+            return Err(Error::InvalidSchema("schema fingerprint mismatch".into()));
+        }
+        Ok(schema)
+    }
+}
+
+impl Field {
+    pub(crate) fn indexes_scalar_list(&self) -> bool {
+        self.options.indexed
+            && self.options.multi_value
+            && matches!(self.field_type, FieldType::I64 | FieldType::Bool)
+    }
+
+    pub(crate) fn accepts(&self, value: &crate::Value) -> bool {
+        matches!(
+            (&self.field_type, value),
+            (
+                FieldType::Text(_) | FieldType::Keyword,
+                crate::Value::String(_)
+            ) | (FieldType::I64, crate::Value::I64(_))
+                | (FieldType::Bool, crate::Value::Bool(_))
+        )
+    }
 }
 
 impl Schema {
@@ -148,29 +206,29 @@ impl Schema {
     }
 
     pub fn fields(&self) -> &[Field] {
-        &self.fields
+        &self.0.fields
     }
 
     pub fn field(&self, id: FieldId) -> Option<&Field> {
-        self.fields.get(id.index())
+        self.0.fields.get(id.index())
     }
 
     pub fn field_by_name(&self, name: &str) -> Option<&Field> {
-        self.fields.iter().find(|field| field.name == name)
+        self.0.fields.iter().find(|field| field.name == name)
     }
 
     #[must_use]
     pub const fn position_encoding(&self) -> PositionEncoding {
-        self.position_encoding
+        self.0.position_encoding
     }
 
     #[must_use]
     pub const fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
+        self.0.fingerprint
     }
 
     pub(crate) fn dictionary(&self) -> Option<&DictionaryConfig> {
-        self.dictionary.as_ref()
+        self.0.dictionary.as_ref()
     }
 }
 
@@ -270,12 +328,12 @@ impl SchemaBuilder {
         }
         let fingerprint =
             schema_fingerprint(&fields, self.position_encoding, self.dictionary.as_ref());
-        Ok(Schema {
+        Ok(Schema(SerializedSchema {
             fields,
             position_encoding: self.position_encoding,
             dictionary: self.dictionary,
             fingerprint,
-        })
+        }))
     }
 }
 

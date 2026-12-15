@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::FieldId;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Value {
     String(String),
     I64(i64),
@@ -94,23 +94,4 @@ impl Document {
         }
         self
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum Mutation {
-    Upsert(Document),
-    Delete(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MutationResult {
-    pub inserted: bool,
-    pub sequence: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchResult {
-    pub upserted: usize,
-    pub deleted: usize,
-    pub sequence: u64,
 }
