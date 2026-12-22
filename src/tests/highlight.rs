@@ -201,3 +201,71 @@ fn highlight_values_matches_search_for_or_queries() {
         }
     }
 }
+
+/// A highlighter built once per query highlights every document exactly like
+/// `highlight_values`, in UTF-16 and bytes.
+#[test]
+fn highlighter_matches_highlight_values() {
+    let texts = [
+        ("sample", SAMPLE),
+        ("plain", "plain quasar notes"),
+        ("anchor", "😀块级锚固点"),
+        ("mixed", "部署 cache 移动 deploy"),
+    ];
+    let mut queries = vec![
+        ("quasar", SearchMode::Exact),
+        ("qua", SearchMode::Auto),
+        ("uasa", SearchMode::Hybrid),
+        ("quasr", SearchMode::Auto),
+        ("移动端同步", SearchMode::Hybrid),
+        ("块锚点", SearchMode::Hybrid),
+        ("块锚点", SearchMode::Auto),
+        ("部署 cache", SearchMode::Hybrid),
+    ];
+    if cfg!(feature = "pinyin") {
+        queries.extend([("yidong", SearchMode::Hybrid), ("ydd", SearchMode::Auto)]);
+    }
+    for encoding in [PositionEncoding::Utf16, PositionEncoding::Bytes] {
+        let mut builder = Schema::builder().position_encoding(encoding);
+        let workspace = builder.keyword("workspace", FieldOptions::indexed_stored());
+        let content = builder.text("content", full_text(), FieldOptions::new().indexed());
+        let fixture = Fixture {
+            schema: builder.build().unwrap(),
+            workspace,
+            content,
+        };
+        let mut index = MemoryIndex::new(fixture.schema.clone());
+        for (id, text) in texts {
+            index.upsert(doc(&fixture, id, "w1", text)).unwrap();
+        }
+        for (q, mode) in &queries {
+            let query = Query::boolean(
+                vec![],
+                vec![
+                    Query::text(fixture.content, *q, *mode),
+                    Query::term(fixture.workspace, "w2"),
+                ],
+                vec![],
+            );
+            let highlighter = index.highlighter(&query, &[fixture.content]).unwrap();
+            for (id, text) in texts.iter().chain([&("missing", "")]) {
+                let expected = index.highlight_values(&query, id, fixture.content, &[text]);
+                let actual = highlighter.highlight_values(id, fixture.content, &[text]);
+                assert_eq!(actual, expected, "{encoding:?} {q} {mode:?} {id}");
+            }
+            assert!(
+                highlighter
+                    .highlight_values("sample", fixture.content, &[])
+                    .is_err()
+            );
+            assert!(
+                highlighter
+                    .highlight_values("sample", fixture.workspace, &["w1"])
+                    .is_err(),
+                "a field outside the highlighter is refused"
+            );
+        }
+        let query = Query::text(fixture.content, "quasar", SearchMode::Auto);
+        assert!(index.highlighter(&query, &[fixture.workspace]).is_err());
+    }
+}

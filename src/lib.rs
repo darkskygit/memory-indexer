@@ -22,7 +22,7 @@ pub use schema::{
     Field, FieldId, FieldOptions, FieldType, PositionEncoding, Schema, SchemaBuilder, TextOptions,
 };
 pub use search::{
-    AggregationResult, Bucket, Highlight, Query, SearchHit, SearchMode, SearchOptions,
+    AggregationResult, Bucket, Highlight, Highlighter, Query, SearchHit, SearchMode, SearchOptions,
     SearchResult, Sort, SortOrder, SortValue, TermsAggregation,
 };
 

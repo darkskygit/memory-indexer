@@ -178,7 +178,7 @@ impl MemoryIndex {
         &self,
         ranked: Vec<Ranked>,
         options: &SearchOptions,
-        highlight_terms: &MatchedTerms<'_>,
+        highlight_terms: &MatchedTerms,
     ) -> Vec<SearchHit> {
         let sorts = effective_sorts(&options.sort);
         ranked
