@@ -47,6 +47,106 @@ fn ids(result: SearchResult) -> Vec<String> {
 }
 
 #[test]
+fn filtered_common_phrase_keeps_the_wide_match_score() {
+    let fixture = fixture(PositionEncoding::Bytes);
+    let mut index = MemoryIndex::new(fixture.schema.clone());
+    for doc in 0..64 {
+        let workspace = if doc == 63 { "selected" } else { "other" };
+        index
+            .upsert(document(
+                &fixture,
+                &format!("doc-{doc:02}"),
+                workspace,
+                "common phrase",
+                0,
+            ))
+            .unwrap();
+    }
+
+    let query = Query::text(fixture.content, "common phrase", SearchMode::Exact);
+    let wide = index.search(&query, SearchOptions::new(64)).unwrap();
+    assert_eq!(wide.total, 64);
+    assert_eq!(wide.hits.len(), 64);
+    let expected = &wide.hits[63];
+    assert_eq!(expected.id, "doc-63");
+    assert!(expected.score > 0.0);
+    let filtered = index
+        .search(
+            &Query::boolean(
+                vec![Query::term(fixture.workspace, "selected"), query],
+                vec![],
+                vec![],
+            ),
+            SearchOptions::new(64),
+        )
+        .unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.hits.len(), 1);
+    assert_eq!(filtered.hits[0].id, expected.id);
+    assert_eq!(filtered.hits[0].score.to_bits(), expected.score.to_bits());
+    assert_eq!(filtered.hits[0].sort_values, expected.sort_values);
+}
+
+#[test]
+fn optional_should_keeps_scores_and_minimum_should_match_filters() {
+    let fixture = fixture(PositionEncoding::Bytes);
+    let mut index = MemoryIndex::new(fixture.schema.clone());
+    for (id, content) in [
+        ("both", "base red blue"),
+        ("red", "base red filler"),
+        ("blue", "base blue filler"),
+        ("neither", "base other filler"),
+    ] {
+        index
+            .upsert(document(&fixture, id, "workspace", content, 0))
+            .unwrap();
+    }
+    let text = |term| Query::text(fixture.content, term, SearchMode::Exact);
+    let clauses = [
+        text("base"),
+        text("red"),
+        Query::Boost {
+            query: Box::new(text("blue")),
+            factor: 2.0,
+        },
+    ];
+    let clause_hits = clauses
+        .each_ref()
+        .map(|clause| index.search(clause, SearchOptions::new(4)).unwrap().hits);
+    for (minimum_should_match, expected_ids) in [
+        (None, &["both", "blue", "red", "neither"][..]),
+        (Some(0), &["both", "blue", "red", "neither"][..]),
+        (Some(1), &["both", "blue", "red"][..]),
+        (Some(2), &["both"][..]),
+    ] {
+        let result = index
+            .search(
+                &Query::Boolean {
+                    must: vec![clauses[0].clone()],
+                    should: clauses[1..].to_vec(),
+                    must_not: vec![],
+                    minimum_should_match,
+                },
+                SearchOptions::new(4),
+            )
+            .unwrap();
+        assert_eq!(result.total, expected_ids.len());
+        assert_eq!(result.hits.len(), expected_ids.len());
+        for (hit, id) in result.hits.iter().zip(expected_ids) {
+            assert_eq!(hit.id, *id);
+            let score = |clause: usize| {
+                clause_hits[clause]
+                    .iter()
+                    .find(|hit| hit.id == *id)
+                    .map_or(0.0, |hit| hit.score)
+            };
+            let expected = score(0) + (score(1) + score(2));
+            assert_eq!(hit.score.to_bits(), expected.to_bits(), "{id}");
+        }
+    }
+}
+
+#[test]
 fn multilingual_and_pinyin_semantics() {
     let mut cases = vec![
         (
