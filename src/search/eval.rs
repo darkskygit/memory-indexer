@@ -181,18 +181,21 @@ impl BooleanPlan<'_> {
         if self.should.is_empty() {
             return EvalResult { docs, scores };
         }
-        let mut counts = DocAccumulator::<u16>::new(docs.len() as usize, capacity);
+        let mut counts =
+            (self.required > 0).then(|| DocAccumulator::<u16>::new(docs.len() as usize, capacity));
         let mut should_scores = Scores::Zero;
         for plan in &self.should {
             let result = plan.evaluate(&docs, capacity);
-            for doc in &result.docs {
-                if let Some(count) = counts.entry(doc) {
-                    *count = count.saturating_add(1);
+            if let Some(counts) = &mut counts {
+                for doc in &result.docs {
+                    if let Some(count) = counts.entry(doc) {
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
             should_scores.add_from(&result.scores, &result.docs, capacity);
         }
-        if self.required > 0 {
+        if let Some(counts) = counts {
             let mut matched = RoaringBitmap::new();
             counts.for_each(|doc, count| {
                 if usize::from(count) >= self.required {

@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::{
+    doc_count,
     eval::{DocAccumulator, EvalResult, Scores},
     plan::{MAX_QUERY_TOKENS, TextClause},
     proximity::{PHRASE_TIER, Phrase, cluster_tier, ordered_terms},
@@ -92,11 +93,12 @@ fn score_tokens(
         .iter()
         .map(|token| text_candidates(index, &token.term, mode))
         .collect::<Vec<_>>();
-    let expected = token_candidates
+    let estimated_postings = token_candidates
         .iter()
         .flatten()
         .map(|candidate| index.postings(candidate.domain, candidate.term).len())
-        .sum::<usize>();
+        .fold(0usize, usize::saturating_add);
+    let expected = estimated_postings.min(doc_count(allowed));
     let mut matches = DocAccumulator::<(f32, u64)>::new(expected, capacity);
     let live_count = index.exists.len().max(1) as f32;
     let mut token_best: HashMap<DocId, f32> = HashMap::new();
